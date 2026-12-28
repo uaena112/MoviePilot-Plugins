@@ -4,7 +4,7 @@
 
 - 插件 ID：`DailyCheckIn`
 - 插件目录：`plugins.v3/dailycheckin/`（插件 ID 全小写）
-- 版本：1.0.1
+- 版本：1.0.2
 - 作者：uaena112
 - 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，**不依赖 Playwright / 无头浏览器**）
 - 无第三方 Python 依赖（仅使用 `httpx`，MoviePilot 自带）
@@ -13,7 +13,7 @@
 
 1. **re0.me 签到**：复刻浏览器里的 Next.js Server Action 请求（`POST https://re0.me/`，Header `next-action`、`next-router-state-tree`，Body 普通签名为 `[false]`、赌狗签名为 `[true]`）。
    - 站点限制**普通签到与赌狗签到每天只能签一种**：配置里三选一（关闭 / 普通签到 / 赌狗签到），默认普通签到，赌狗签到会消耗积分。
-   - 签到返回 409 时：若是站点刚更新部署导致 Server Action 过期，会自动不带缓存重新探测 action ID，并按「失败自动重试次数」重试；其它 409 会把站点响应体写进日志方便排查。
+   - 签到返回 409 时：若是站点刚更新部署导致 Server Action 过期，会自动不带缓存重新探测 action ID，并按「失败自动重试次数」与「重试间隔」重试；其它 409 会把站点响应体写进日志方便排查。
    - 每次执行前自动从站点首页的 layout chunk 里探测最新的 Server Action ID，探测失败回退到内置值，站点更新后无需改代码。
    - re0.me 常态化屏蔽大陆 IP，且 `cf_clearance` 与出口 IP、User-Agent 绑定：需填写 **HTTP 代理** 并粘贴 **与代理出口 IP 一致的完整 Cookie**（含 `cf_clearance`），UA 默认 Edge 桌面版。
 2. **115 枫叶签到**：使用**安卓端 Cookie**（含 `UID`）请求 `points_sign` 接口。先 GET 判断今日是否已签，未签则按 `sha1("{UID}-Points_Sign@#115-{时间戳}")` 生成 token 后 POST。
@@ -27,14 +27,14 @@
 
 ## 二、安装
 
-1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.1.zip` 手动安装）。
+1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.2.zip` 手动安装）。
 2. 启用插件 → 填写配置 → 保存。
 3. 在插件详情页点「立即签到」验证结果（或勾选「保存后立即签到一次」）。
 
 ### 发布机制
 
 - 索引位于 `package.v3.json`（`release: true`、`system_version: ">=3.0.0"`），源码位于 `plugins.v3/dailycheckin/`。
-- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.1` 并上传资产 `dailycheckin_v1.0.1.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
+- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.2` 并上传资产 `dailycheckin_v1.0.2.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
 - MoviePilot 优先从 Release 安装，失败时回退到仓库内 `plugins.v3/dailycheckin/` 文件列表安装。
 
 ## 三、配置项
@@ -45,7 +45,8 @@
 | 签到后发送通知 | 签到结束通过 MoviePilot 原生通知渠道发送汇总 | 开 |
 | 保存后立即签到一次 | 保存配置时排队执行一次签到（自动复位开关） | 关 |
 | 定时签到周期 | 5 位 cron，留空不定时 | `5 8 * * *` |
-| 失败自动重试次数 | 签到出现错误（网络异常 / 接口 409 等）时自动重试，间隔 3 秒；可选 0~5 次；Cookie 失效、已签到不重试 | 1 次 |
+| 失败自动重试次数 | 签到出现错误（网络异常 / 接口 409 等）时自动重试；可选 0~5 次；Cookie 失效、已签到不重试 | 1 次 |
+| 重试间隔（秒） | 每次失败后等待多久再重试，1~600 秒 | 10 秒 |
 | re0.me 签到类型 | `关闭` / `普通签到（每日签到）` / `赌狗签到（消耗积分）` 三选一（每天只能签一种，兼容旧版两个开关配置） | 普通签到 |
 | 代理地址 | re0.me 必需，HTTP 代理，如 `http://127.0.0.1:7890` | 空 |
 | User-Agent | 需与导出 Cookie 的浏览器一致，留空用默认 Edge UA | 默认 |
@@ -78,6 +79,10 @@
 数据目录：`config/plugins/dailycheckin/`，包含 `result.json`（最近结果）、`state.json`（Cookie 失效标记与摘要，不存明文）、`qr_session.json`（扫码会话）、`history.log`（运行日志，超过 64KB 裁剪到最近 300 行）。
 
 ## 六、更新记录
+
+### v1.0.2
+
+- 新增「重试间隔（秒）」配置（1~600 秒，默认 10 秒），替代原先固定的 3 秒；重试日志按实际间隔显示。
 
 ### v1.0.1
 

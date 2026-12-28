@@ -72,13 +72,13 @@
 
 - 插件 ID：`DailyCheckIn`
 - 插件目录：`plugins.v3/dailycheckin/`
-- 版本：1.0.1
+- 版本：1.0.2
 - 作者：uaena112
 - 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，不依赖 Playwright）
 - 完整说明见 [plugins.v3/dailycheckin/README.md](plugins.v3/dailycheckin/README.md)
 
 ## 简介
 
-1. re0.me 普通签到与赌狗签到每天只能签一种（插件里三选一，默认普通，赌狗消耗积分），走 Next.js Server Action 接口并自动探测 action ID（禁缓存）；签到失败可按配置自动重试（次数可设，默认 1 次，间隔 3 秒）；需配置代理与完整 Cookie（含 `cf_clearance`，与代理出口 IP、UA 一致）。
+1. re0.me 普通签到与赌狗签到每天只能签一种（插件里三选一，默认普通，赌狗消耗积分），走 Next.js Server Action 接口并自动探测 action ID（禁缓存）；签到失败可按配置自动重试（次数默认 1 次、间隔默认 10 秒，均可在设置里调整）；需配置代理与完整 Cookie（含 `cf_clearance`，与代理出口 IP、UA 一致）。
 2. 115 枫叶签到使用安卓端 Cookie（含 `UID`），可在详情页点「115 扫码登录」用手机 115 App 扫码自动获取。
 3. 每次签到通过 `post_message` 发原生通知；Cookie 失效时详情页告警并通知修复方法，粘贴新 Cookie 保存即恢复，无需重启。
