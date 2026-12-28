@@ -4,7 +4,7 @@
 
 - 插件 ID：`DailyCheckIn`
 - 插件目录：`plugins.v3/dailycheckin/`（插件 ID 全小写）
-- 版本：1.0.2
+- 版本：1.0.3
 - 作者：uaena112
 - 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，**不依赖 Playwright / 无头浏览器**）
 - 无第三方 Python 依赖（仅使用 `httpx`，MoviePilot 自带）
@@ -27,14 +27,14 @@
 
 ## 二、安装
 
-1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.2.zip` 手动安装）。
+1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.3.zip` 手动安装）。
 2. 启用插件 → 填写配置 → 保存。
 3. 在插件详情页点「立即签到」验证结果（或勾选「保存后立即签到一次」）。
 
 ### 发布机制
 
 - 索引位于 `package.v3.json`（`release: true`、`system_version: ">=3.0.0"`），源码位于 `plugins.v3/dailycheckin/`。
-- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.2` 并上传资产 `dailycheckin_v1.0.2.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
+- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.3` 并上传资产 `dailycheckin_v1.0.3.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
 - MoviePilot 优先从 Release 安装，失败时回退到仓库内 `plugins.v3/dailycheckin/` 文件列表安装。
 
 ## 三、配置项
@@ -79,6 +79,11 @@
 数据目录：`config/plugins/dailycheckin/`，包含 `result.json`（最近结果）、`state.json`（Cookie 失效标记与摘要，不存明文）、`qr_session.json`（扫码会话）、`history.log`（运行日志，超过 64KB 裁剪到最近 300 行）。
 
 ## 六、更新记录
+
+### v1.0.3
+
+- 修复 re0.me 409 `action_token_invalid`（“安全验证已更新，请重试”）被当作普通冲突的问题：解析扁平 JSON 响应体，归类为可重试的安全验证过期。
+- 探测 action 时合并站点通过 Set-Cookie 新下发的 Cookie 并带入签到 POST；探测不到 action 回退默认值时输出告警日志。
 
 ### v1.0.2
 
