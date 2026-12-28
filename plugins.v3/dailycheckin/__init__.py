@@ -27,7 +27,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.0.2"
 RESULT_FILE = "result.json"
 STATE_FILE = "state.json"
 QR_FILE = "qr_session.json"
@@ -76,8 +76,8 @@ P115_QR_RESULT_URL = f"https://qrcodeapi.115.com/app/1.0/{P115_QR_APP}/1.0/login
 P115_QR_POLL_SECONDS = 2.0
 P115_QR_MAX_SECONDS = 300
 
-# 签到失败后的自动重试间隔（秒）；重试次数由配置 retry_times 控制
-RETRY_DELAY_SECONDS = 3
+# 签到失败后的默认重试间隔（秒）；次数与间隔分别由配置 retry_times / retry_delay 控制
+RETRY_DELAY_SECONDS = 10
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -85,6 +85,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "onlyonce": False,
     "cron": "5 8 * * *",
     "retry_times": 1,
+    "retry_delay": 10,
     "re0_mode": "normal",
     "re0_cookie": "",
     "re0_ua": RE0_DEFAULT_UA,
@@ -149,6 +150,17 @@ def _normalize_retry_times(value: Any) -> int:
     return max(0, min(times, 5))
 
 
+def _normalize_retry_delay(value: Any) -> int:
+    """归一失败重试间隔（秒）：1~600 的整数，默认 10 秒，非法值回退默认值。"""
+    if isinstance(value, bool) or value is None:
+        return 10
+    try:
+        delay = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 10
+    return max(1, min(delay, 600))
+
+
 def _normalize_re0_mode(raw: Any) -> str:
     """归一 re0 签到类型（off / normal / gambler），并兼容 1.0.0 的两个独立布尔开关。"""
     if not isinstance(raw, dict):
@@ -180,6 +192,7 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["notify"] = bool(cfg.get("notify"))
     cfg["onlyonce"] = bool(cfg.get("onlyonce"))
     cfg["retry_times"] = _normalize_retry_times(cfg.get("retry_times"))
+    cfg["retry_delay"] = _normalize_retry_delay(cfg.get("retry_delay"))
     cfg["re0_mode"] = _normalize_re0_mode(config)
     cfg["p115_enabled"] = bool(cfg.get("p115_enabled"))
     cfg["cron"] = str(cfg.get("cron") or "").strip()
@@ -643,9 +656,9 @@ class DailyCheckIn(_PluginBase):
     """每日签到插件主类：管理配置、定时与手动签到、115 扫码登录、Cookie 失效状态、详情页和接口。"""
 
     plugin_name = "每日签到"
-    plugin_desc = "每天定时为 re0.me（普通签到 / 赌狗签到，每天只能签一种）与 115 网盘（枫叶签到）签到，失败可按配置自动重试；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。"
+    plugin_desc = "每天定时为 re0.me（普通签到 / 赌狗签到，每天只能签一种）与 115 网盘（枫叶签到）签到，失败可按配置自动重试（次数与间隔可调）；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/signin.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_label = "签到,115,re0,通知"
     plugin_author = "uaena112"
     author_url = "https://github.com/uaena112"
@@ -981,6 +994,7 @@ class DailyCheckIn(_PluginBase):
         task = "gambler" if gambler else "normal"
         label = "re0 赌狗签到" if gambler else "re0 普通签到"
         attempts = 1 + int(cfg.get("retry_times") or 0)
+        delay = int(cfg.get("retry_delay") or RETRY_DELAY_SECONDS)
 
         def one(result: Dict[str, Any]) -> List[dict]:
             return [self._item("re0", task, label, result)]
@@ -1009,9 +1023,9 @@ class DailyCheckIn(_PluginBase):
                 self._log(
                     "WARN",
                     f"{label}第 {attempt} 次失败：{result.get('message') or '未知错误'}；"
-                    f"{RETRY_DELAY_SECONDS} 秒后自动重试（{attempt + 1}/{attempts}）",
+                    f"{delay} 秒后自动重试（{attempt + 1}/{attempts}）",
                 )
-                time.sleep(RETRY_DELAY_SECONDS)
+                time.sleep(delay)
         return one(result)
 
     def _run_p115(self) -> dict:
@@ -1020,6 +1034,7 @@ class DailyCheckIn(_PluginBase):
         cookie = normalize_cookie(cfg.get("p115_cookie"))
         label = "115 枫叶签到"
         attempts = 1 + int(cfg.get("retry_times") or 0)
+        delay = int(cfg.get("retry_delay") or RETRY_DELAY_SECONDS)
         client = _make_client(timeout=20.0)
         try:
             result: Dict[str, Any] = _result(STATUS_ERROR, "未执行签到")
@@ -1031,9 +1046,9 @@ class DailyCheckIn(_PluginBase):
                     self._log(
                         "WARN",
                         f"{label}第 {attempt} 次失败：{result.get('message') or '未知错误'}；"
-                        f"{RETRY_DELAY_SECONDS} 秒后自动重试（{attempt + 1}/{attempts}）",
+                        f"{delay} 秒后自动重试（{attempt + 1}/{attempts}）",
                     )
-                    time.sleep(RETRY_DELAY_SECONDS)
+                    time.sleep(delay)
         finally:
             client.close()
         return self._item("p115", "sign", label, result)
