@@ -1,0 +1,83 @@
+# 每日签到（MoviePilot V3 插件）
+
+每天定时为 **re0.me**（普通签到 / 赌狗签到）与 **115 网盘**（枫叶签到）签到；结果通过 MoviePilot 原生通知渠道推送，Cookie 失效会提醒，替换 Cookie 保存即恢复，详情页支持 **115 扫码登录** 直接更新 Cookie。
+
+- 插件 ID：`DailyCheckIn`
+- 插件目录：`plugins.v3/dailycheckin/`（插件 ID 全小写）
+- 版本：1.0.0
+- 作者：uaena112
+- 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，**不依赖 Playwright / 无头浏览器**）
+- 无第三方 Python 依赖（仅使用 `httpx`，MoviePilot 自带）
+
+## 一、它做什么
+
+1. **re0.me 签到**：复刻浏览器里的 Next.js Server Action 请求（`POST https://re0.me/`，Header `next-action`、`next-router-state-tree`，Body 普通签名为 `[false]`、赌狗签名为 `[true]`）。
+   - 普通签到与赌狗签到**互相独立**，赌狗签到默认关闭（会消耗积分）。
+   - 每次执行前自动从站点首页的 layout chunk 里探测最新的 Server Action ID，探测失败回退到内置值，站点更新后无需改代码。
+   - re0.me 常态化屏蔽大陆 IP，且 `cf_clearance` 与出口 IP、User-Agent 绑定：需填写 **HTTP 代理** 并粘贴 **与代理出口 IP 一致的完整 Cookie**（含 `cf_clearance`），UA 默认 Edge 桌面版。
+2. **115 枫叶签到**：使用**安卓端 Cookie**（含 `UID`）请求 `points_sign` 接口。先 GET 判断今日是否已签，未签则按 `sha1("{UID}-Points_Sign@#115-{时间戳}")` 生成 token 后 POST。
+   - 注意：必须是安卓端 Cookie，**浏览器网页 Cookie 会失败**。推荐直接使用详情页的「115 扫码登录」获取安卓端 Cookie。
+3. **原生通知**：每次签到结束调用 `self.post_message`（走 MoviePilot 系统通知渠道与开关）。Cookie 失效时标题为「每日签到：Cookie 已失效」，正文附带具体修复步骤。
+4. **Cookie 失效与恢复**：
+   - Cookie 失效（re0 返回 403/未登录、115 返回 errno 99/911/401）时，详情页顶部显示红色告警并在状态中记录。
+   - 在插件「设置」中粘贴新 Cookie 保存即恢复：`init_plugin` 检测到 Cookie 摘要变化会自动清除失效标记，**无需重启**。
+   - 115 也可点详情页「115 扫码登录」，手机 115 App 扫码确认后自动换取安卓端 Cookie、写入配置、清除失效标记并发送通知。
+5. **详情页**：Cookie 状态告警、立即签到 / 刷新状态 / 清空日志 按钮、最近一次签到结果表、115 扫码登录卡片（二维码、扫码状态、重新生成）、运行日志（最近 120 条，可清空）。
+
+## 二、安装
+
+1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.0.zip` 手动安装）。
+2. 启用插件 → 填写配置 → 保存。
+3. 在插件详情页点「立即签到」验证结果（或勾选「保存后立即签到一次」）。
+
+### 发布机制
+
+- 索引位于 `package.v3.json`（`release: true`、`system_version: ">=3.0.0"`），源码位于 `plugins.v3/dailycheckin/`。
+- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.0` 并上传资产 `dailycheckin_v1.0.0.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
+- MoviePilot 优先从 Release 安装，失败时回退到仓库内 `plugins.v3/dailycheckin/` 文件列表安装。
+
+## 三、配置项
+
+| 配置 | 说明 | 默认 |
+| --- | --- | --- |
+| 启用插件 | 总开关 | 关 |
+| 签到后发送通知 | 签到结束通过 MoviePilot 原生通知渠道发送汇总 | 开 |
+| 保存后立即签到一次 | 保存配置时排队执行一次签到（自动复位开关） | 关 |
+| 定时签到周期 | 5 位 cron，留空不定时 | `5 8 * * *` |
+| 普通签到（每日签到） | re0.me 每日签到 | 开 |
+| 赌狗签到 | re0.me 赌狗签到（消耗积分，独立开关） | 关 |
+| 代理地址 | re0.me 必需，HTTP 代理，如 `http://127.0.0.1:7890` | 空 |
+| User-Agent | 需与导出 Cookie 的浏览器一致，留空用默认 Edge UA | 默认 |
+| re0 Cookie | 浏览器完整 Cookie（含 `cf_clearance`），与代理出口 IP 一致 | 空 |
+| 启用 115 枫叶签到 | 115 网盘每日签到 | 开 |
+| 115 Cookie（安卓端） | 安卓端 Cookie（含 `UID`），推荐扫码获取 | 空 |
+
+## 四、115 扫码登录
+
+1. 打开插件详情页，在「115 扫码登录」卡片点「115 扫码登录（获取 Cookie）」。
+2. 页面出现二维码，用手机 115 App 扫码并在手机上确认。
+3. 插件后台每 2 秒轮询一次（最长 5 分钟），确认后自动换取安卓端 Cookie（`UID/CID/SEID/KID`）写入配置并清除失效标记，同时发一条通知；页面点「刷新扫码状态」即可看到结果。
+4. 二维码过期或取消后，点「获取登录二维码」重新生成。
+
+扫码使用的是 115 的 `qrcodeapi.115.com` 接口（`android` 应用，拿到的就是安卓端 Cookie，可直接用于枫叶签到）。
+
+## 五、接口
+
+`/api/v1/plugin/DailyCheckIn/...`（均需 Bearer 鉴权）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/run` | 立即执行签到，同步返回结果 |
+| POST | `/refresh` | 刷新页面状态 |
+| POST | `/clear_log` | 清空运行日志 |
+| POST | `/qr_start` | 生成 115 扫码登录二维码并启动轮询 |
+| POST | `/qr_check` | 手动推进一次扫码状态检查 |
+| GET | `/report` | 查询最近一次签到结果与 Cookie 状态 |
+
+数据目录：`config/plugins/dailycheckin/`，包含 `result.json`（最近结果）、`state.json`（Cookie 失效标记与摘要，不存明文）、`qr_session.json`（扫码会话）、`history.log`（运行日志，超过 64KB 裁剪到最近 300 行）。
+
+## 六、更新记录
+
+### v1.0.0
+
+- 首次发布：re0.me 普通签到 + 赌狗签到（独立开关）、115 枫叶签到；原生通知；Cookie 失效告警与替换即恢复；115 扫码登录；详情页结果、扫码卡片与日志。
