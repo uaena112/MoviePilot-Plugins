@@ -1,0 +1,62 @@
+name: Publish Plugin Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read plugin metadata
+        id: meta
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          meta = json.load(open("package.v3.json", encoding="utf-8"))["AutoMissSubscribe"]
+          v = meta["version"]
+          print(f"version={v}")
+          print(f"tag=AutoMissSubscribe_v{v}")
+          print(f"asset=automissubscribe_v{v}.zip")
+          PY
+
+      - name: Build plugin zip
+        env:
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+          root = Path("plugins.v3/automissubscribe")
+          asset = os.environ["ASSET"]
+          files = sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
+          with zipfile.ZipFile(asset, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in files:
+                  zf.write(p, p.relative_to(root).as_posix())
+          print("built", asset, [p.relative_to(root).as_posix() for p in files])
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -e
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "缺集自动订阅 v${VERSION}" \
+              --notes "MoviePilot V3 插件「缺集自动订阅」v${VERSION}：扫描 Emby 剧集缺集并自动创建订阅，详情页展示缺集明细、订阅状态与运行日志。" \
+              --latest
+          fi
