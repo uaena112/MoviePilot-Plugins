@@ -10,6 +10,17 @@ MAX_ROWS = 300
 MAX_ERRORS = 10
 # 详情页最多展示的日志行数
 MAX_LOG_LINES = 120
+# 扫描结果文件最多保存的明细行数（与插件主模块一致）
+MAX_RESULT_ROWS = 1000
+
+
+def _parse_total_rows(value: Any, fallback: int) -> int:
+    """解析扫描结果总行数，非法值回退为实际行数。"""
+    try:
+        total = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(total, fallback)
 
 _ACTION_COLORS = {
     "已自动订阅": "success",
@@ -105,9 +116,22 @@ def build_form(server_items: List[str]) -> List[dict]:
                 _section("缺集与自动订阅"),
                 _row(
                     _switch("auto_subscribe", "发现缺集自动创建订阅", md=4),
-                    _text("min_missing", "最少缺几集才订阅", "同一季已播集里缺的集数达到该值才处理", md=4,
+                    _col([{
+                        "component": "VSelect",
+                        "props": {
+                            "model": "subscribe_scope",
+                            "label": "订阅范围",
+                            "items": [
+                                {"title": "仅缺集季（默认）", "value": "missing"},
+                                {"title": "全部已播季（含无缺集）", "value": "all"},
+                            ],
+                            "hint": "仅缺集季：只为已播集有缺集且达到「最少缺几集」的季创建订阅；全部已播季：已开播且未订阅的季都创建订阅（仍受每轮新建上限约束）。",
+                            "persistent-hint": True,
+                        },
+                    }], cols=12, md=4),
+                    _text("min_missing", "最少缺几集才订阅", "仅对「仅缺集季」生效：同一季已播集里缺的集数达到该值才处理", md=4,
                           type="number", min=1, max=999),
-                    _text("max_new_per_run", "每轮最多新建订阅数", "防止一次扫描创建过多订阅", md=4,
+                    _text("max_new_per_run", "每轮最多新建订阅数", "两种范围均生效，防止一次扫描创建过多订阅", md=4,
                           type="number", min=1, max=200),
                 ),
                 _row(_col([{
@@ -116,9 +140,10 @@ def build_form(server_items: List[str]) -> List[dict]:
                         "type": "info",
                         "variant": "tonal",
                         "text": (
-                            "插件只做三件事：读取 Emby 媒体库剧集、对照 TMDB 已播出集数找出缺集、对缺集且未订阅的季调用 MoviePilot 原生订阅接口创建订阅。"
+                            "插件只做三件事：读取 Emby 媒体库剧集、对照 TMDB 已播出集数找出缺集、对符合条件的季调用 MoviePilot 原生订阅接口创建订阅。"
+                            "「订阅范围」可选仅缺集季（默认）或全部已播季（无缺集的已播季也订阅）。"
                             "不修改、不删除任何媒体文件；是否追剧、下载与整理仍由 MoviePilot 订阅流程负责。"
-                            "缺集只与 TMDB 已播出的集比较，未播出的集不会触发订阅；无法取得 TMDB ID 或 TMDB 查询失败的剧集会记入扫描错误。"
+                            "缺集只与 TMDB 已播出的集比较，未播出的季不会触发订阅；无法取得 TMDB ID 或 TMDB 查询失败的剧集会记入扫描错误。"
                         ),
                     },
                 }])),
@@ -279,6 +304,7 @@ def build_page(
         })
 
     rows = result.get("rows") or []
+    total_rows = _parse_total_rows(result.get("rows_total"), len(rows))
     if rows:
         shown = rows[:MAX_ROWS]
         table = {
@@ -304,14 +330,17 @@ def build_page(
         out.append({
             "component": "div",
             "props": {"class": "text-subtitle-1 font-weight-bold mt-3 mb-2"},
-            "text": f"缺集明细（{len(rows)} 季）",
+            "text": f"剧集季明细（{total_rows} 季）",
         })
         out.append(table)
-        if len(rows) > len(shown):
+        if total_rows > len(shown):
             out.append({
                 "component": "div",
                 "props": {"class": "text-caption pa-2"},
-                "text": f"仅显示前 {len(shown)} 条，共 {len(rows)} 条；完整数据可调用插件 /report 接口获取。",
+                "text": (
+                    f"仅显示前 {len(shown)} 条，共 {total_rows} 条；"
+                    f"扫描结果最多保存 {MAX_RESULT_ROWS} 条，完整明细请查看运行日志或缩小媒体库范围。"
+                ),
             })
     else:
         out.append({

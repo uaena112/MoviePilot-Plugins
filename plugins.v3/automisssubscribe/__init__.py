@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -21,15 +22,21 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 RESULT_FILE = "result.json"
 LOG_FILE = "history.log"
 TMDB_CACHE_FILE = "tmdb_cache.json"
 SCAN_JOB_ID = "scan"
 MAX_LOG_LINES = 300
 PAGE_LOG_LINES = 120
+MAX_RESULT_ROWS = 1000
 SUBSCRIPTION_PAGE_SIZE = 200
 MAX_SUBSCRIPTION_PAGES = 50
+# TMDB 并发获取季详情的线程数：兼顾速度、低内存与请求频率
+TMDB_WORKERS = 4
+# 缓存格式版本：v2 起按季记录抓取时间并使用紧凑单集数组
+CACHE_VERSION = 2
+SUBSCRIBE_SCOPES = ("missing", "all")
 
 # 已完结剧集季集结构基本不变，缓存更久；连载中每天刷新
 ENDED_TTL_SECONDS = 30 * 86400
@@ -54,6 +61,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "servers": [],
     "libraries": [],
     "auto_subscribe": True,
+    "subscribe_scope": "missing",
     "min_missing": 1,
     "max_new_per_run": 20,
 }
@@ -113,6 +121,8 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["cron"] = str(cfg.get("cron") or "").strip()
     cfg["servers"] = _to_str_list(cfg.get("servers"))
     cfg["libraries"] = _to_str_list(cfg.get("libraries"))
+    scope = str(cfg.get("subscribe_scope") or "missing").strip().lower()
+    cfg["subscribe_scope"] = scope if scope in SUBSCRIBE_SCOPES else "missing"
     min_missing = _parse_int(cfg.get("min_missing"))
     cfg["min_missing"] = max(1, min(999, min_missing if min_missing is not None else 1))
     max_new = _parse_int(cfg.get("max_new_per_run"))
@@ -232,6 +242,25 @@ class _EmbyReader:
             if isinstance(item, dict) and not _is_virtual(item)
         ]
 
+    def iter_library_episodes(self, parent_id: str) -> Iterator[dict]:
+        """分页读取整个媒体库的单集（仅请求集号/季号/剧集 ID 字段），用于批量建立缺集索引。"""
+        yield from self.iter_items(
+            parent_id, "Episode", "SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,LocationType"
+        )
+
+
+def _library_episode_map(reader: _EmbyReader, parent_id: str) -> Dict[str, Dict[int, set]]:
+    """把媒体库内所有单集按 SeriesId 聚合为 剧集ID -> 季号 -> 已有集号集合。"""
+    episode_map: Dict[str, Dict[int, set]] = {}
+    for item in reader.iter_library_episodes(parent_id):
+        if _is_virtual(item):
+            continue
+        series_id = str(item.get("SeriesId") or "").strip()
+        if not series_id:
+            continue
+        _record_episode(episode_map.setdefault(series_id, {}), item)
+    return episode_map
+
 
 def _select_libraries(libraries: List[dict], names: List[str]) -> List[Tuple[str, str, str]]:
     """筛选需要扫描的媒体库，返回 (名称, ID, 类型)。"""
@@ -254,21 +283,43 @@ def _select_libraries(libraries: List[dict], names: List[str]) -> List[Tuple[str
     return selected
 
 
+def _record_episode(index: Dict[int, set], item: dict) -> None:
+    """把单个 Emby 单集条目写入 季号 -> 集号集合（支持多集文件 IndexNumberEnd）。"""
+    season = _parse_int(item.get("ParentIndexNumber"))
+    episode = _parse_int(item.get("IndexNumber"))
+    if season is None or episode is None:
+        return
+    end = _parse_int(item.get("IndexNumberEnd"))
+    if end is None or end < episode or end - episode > 50:
+        end = episode
+    bucket = index.setdefault(season, set())
+    for number in range(episode, end + 1):
+        bucket.add(number)
+
+
 def _episode_index(episodes: List[dict]) -> Dict[int, set]:
     """把 Emby 单集列表转为 季号 -> 已有集号集合（支持多集文件 IndexNumberEnd）。"""
     index: Dict[int, set] = {}
     for item in episodes:
-        season = _parse_int(item.get("ParentIndexNumber"))
-        episode = _parse_int(item.get("IndexNumber"))
-        if season is None or episode is None:
-            continue
-        end = _parse_int(item.get("IndexNumberEnd"))
-        if end is None or end < episode or end - episode > 50:
-            end = episode
-        bucket = index.setdefault(season, set())
-        for number in range(episode, end + 1):
-            bucket.add(number)
+        _record_episode(index, item)
     return index
+
+
+def _episode_entry(raw: Any) -> Optional[dict]:
+    """把缓存中的紧凑单集记录 [集号, 播出日期] 或旧版字典归一为字典。"""
+    if isinstance(raw, (list, tuple)):
+        if len(raw) < 2:
+            return None
+        number = _parse_int(raw[0])
+        if number is None:
+            return None
+        return {"episode": number, "air_date": str(raw[1] or "")[:10]}
+    if isinstance(raw, dict):
+        number = _parse_int(raw.get("episode"))
+        if number is None:
+            return None
+        return {"episode": number, "air_date": str(raw.get("air_date") or "")[:10]}
+    return None
 
 
 class _TmdbError(RuntimeError):
@@ -276,24 +327,39 @@ class _TmdbError(RuntimeError):
 
 
 class _TmdbClient:
-    """按剧集 TMDB ID 读取季集结构（含播出日期），带持久缓存。"""
+    """按剧集 TMDB ID 读取季集结构（含播出日期），按季缓存并并发抓取季详情。"""
 
     def __init__(self, cache_file: Path, language: str = "zh-CN") -> None:
         self._cache_file = cache_file
         self._language = language
         self._api: Any = None
         self._dirty = False
+        self._thread_local = threading.local()
+        self._extra_clients: List[Any] = []
+        self._clients_lock = threading.Lock()
         self._cache: Dict[str, dict] = self._load()
 
     def _load(self) -> Dict[str, dict]:
+        """读取缓存并丢弃长期未使用的条目，减少常驻内存。"""
         try:
             data = json.loads(self._cache_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as err:
             logger.warning(f"缺集自动订阅：TMDB 缓存无法读取，已重建：{err}")
             return {}
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        kept: Dict[str, dict] = {}
+        for key, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            used_at = float(entry.get("used_at") or entry.get("fetched_at") or 0)
+            if now - used_at >= PRUNE_SECONDS:
+                continue
+            kept[str(key)] = entry
+        return kept
 
     def _client(self) -> Any:
         if self._api is None:
@@ -302,12 +368,32 @@ class _TmdbClient:
             self._api = TmdbApi(language=self._language)
         return self._api
 
-    def _fresh(self, entry: dict) -> bool:
-        fetched = float(entry.get("fetched_at") or 0)
-        ttl = ENDED_TTL_SECONDS if str(entry.get("status") or "").lower() in ENDED_STATUSES else ONGOING_TTL_SECONDS
-        return time.time() - fetched < ttl
+    def _season_client(self) -> Any:
+        """每个工作线程独立的 Season 客户端，避免共享 requests.Session 的并发竞争。"""
+        client = getattr(self._thread_local, "season_client", None)
+        if client is None:
+            from app.modules.themoviedb.tmdbv3api import Season
 
-    def _fetch(self, tmdb_id: int) -> dict:
+            client = Season(language=self._language)
+            self._thread_local.season_client = client
+            with self._clients_lock:
+                self._extra_clients.append(client)
+        return client
+
+    @staticmethod
+    def _status_ttl(status: str) -> int:
+        return ENDED_TTL_SECONDS if str(status or "").lower() in ENDED_STATUSES else ONGOING_TTL_SECONDS
+
+    def _details_stale(self, entry: dict, now: float) -> bool:
+        if _parse_int(entry.get("cache_version")) != CACHE_VERSION:
+            return True
+        if not isinstance(entry.get("season_meta"), dict):
+            return True
+        fetched = float(entry.get("fetched_at") or 0)
+        return now - fetched >= self._status_ttl(str(entry.get("status") or ""))
+
+    def _refresh_details(self, tmdb_id: int, entry: Optional[dict]) -> dict:
+        """获取剧集详情与各季元数据，保留已缓存的季详情。"""
         client = self._client()
         try:
             details = _as_dict(client.tv.details(tmdb_id, append_to_response=""))
@@ -315,55 +401,142 @@ class _TmdbClient:
             raise _TmdbError(str(err) or err.__class__.__name__) from err
         if not details.get("id"):
             raise _TmdbError("TMDB 未返回剧集信息")
-        seasons: Dict[str, List[dict]] = {}
+        season_meta: Dict[str, dict] = {}
         for season_info in details.get("seasons") or []:
-            season = _parse_int(_as_dict(season_info).get("season_number"))
+            info = _as_dict(season_info)
+            season = _parse_int(info.get("season_number"))
             if season is None:
                 continue
-            try:
-                season_detail = _as_dict(client.season_obj.details(tmdb_id, season, append_to_response=""))
-            except Exception as err:  # noqa: BLE001
-                raise _TmdbError(f"第 {season} 季读取失败：{err}") from err
-            if not season_detail:
-                raise _TmdbError(f"第 {season} 季读取失败")
-            episodes: List[dict] = []
-            for raw in season_detail.get("episodes") or []:
-                episode = _as_dict(raw)
-                number = _parse_int(episode.get("episode_number"))
-                if number is None:
-                    continue
-                episodes.append({
-                    "episode": number,
-                    "air_date": str(episode.get("air_date") or "")[:10],
-                    "name": str(episode.get("name") or ""),
-                })
-            seasons[str(season)] = episodes
+            count = _parse_int(info.get("episode_count"))
+            season_meta[str(season)] = {
+                "air_date": str(info.get("air_date") or "")[:10],
+                "episode_count": count if count is not None else -1,
+            }
+        previous = entry if isinstance(entry, dict) else {}
+        keep = set(season_meta)
+        seasons = {
+            str(key): value for key, value in (previous.get("seasons") or {}).items()
+            if str(key) in keep and isinstance(value, list)
+        }
+        season_fetched_at = {
+            str(key): float(value or 0) for key, value in (previous.get("season_fetched_at") or {}).items()
+            if str(key) in keep
+        }
         return {
+            "cache_version": CACHE_VERSION,
             "fetched_at": time.time(),
             "status": str(details.get("status") or ""),
-            "name": str(details.get("name") or ""),
+            "season_meta": season_meta,
             "seasons": seasons,
+            "season_fetched_at": season_fetched_at,
         }
 
-    def seasons(self, tmdb_id: int) -> Dict[int, List[dict]]:
-        """返回 季号 -> 该季集列表（含播出日期），优先使用有效缓存。"""
+    @staticmethod
+    def _wanted_seasons(entry: dict, include_specials: bool, today: str) -> List[int]:
+        """只考虑特别篇开关、已开播且集数不为 0 的季，避免请求未开播季。"""
+        wanted: List[int] = []
+        for key, meta in (entry.get("season_meta") or {}).items():
+            season = _parse_int(key)
+            if season is None:
+                continue
+            if season == 0 and not include_specials:
+                continue
+            info = _as_dict(meta)
+            count = _parse_int(info.get("episode_count"))
+            if count is not None and count <= 0:
+                continue
+            air_date = str(info.get("air_date") or "")[:10]
+            if air_date and today and air_date > today:
+                continue
+            wanted.append(season)
+        return sorted(wanted)
+
+    def _season_ttl(self, entry: dict, season: int, latest: int) -> int:
+        """已完结剧集季度长期缓存；连载中只按天刷新最新已播季。"""
+        if str(entry.get("status") or "").lower() in ENDED_STATUSES:
+            return ENDED_TTL_SECONDS
+        return ONGOING_TTL_SECONDS if season == latest else ENDED_TTL_SECONDS
+
+    def _fetch_season(self, tmdb_id: int, season: int) -> Tuple[int, List[List[Any]]]:
+        """读取单季详情并压缩为 [集号, 播出日期]，丢弃未使用的集名等字段。"""
+        client = self._season_client()
+        try:
+            season_detail = _as_dict(client.details(tmdb_id, season, append_to_response=""))
+        except Exception as err:  # noqa: BLE001
+            raise _TmdbError(f"第 {season} 季读取失败：{err}") from err
+        if not season_detail:
+            raise _TmdbError(f"第 {season} 季读取失败")
+        episodes: List[List[Any]] = []
+        for raw in season_detail.get("episodes") or []:
+            episode = _as_dict(raw)
+            number = _parse_int(episode.get("episode_number"))
+            if number is None:
+                continue
+            episodes.append([number, str(episode.get("air_date") or "")[:10]])
+        return season, episodes
+
+    def _fetch_seasons(self, tmdb_id: int, entry: dict, seasons: List[int]) -> None:
+        """并发抓取季详情；成功的季先写入缓存，任一季失败时本次仍抛出错误。"""
+        if not seasons:
+            return
+        seasons_map = entry.setdefault("seasons", {})
+        fetched_at = entry.setdefault("season_fetched_at", {})
+        results: List[Tuple[int, List[List[Any]]]] = []
+        errors: List[str] = []
+        workers = max(1, min(TMDB_WORKERS, len(seasons)))
+        if workers == 1:
+            for season in seasons:
+                try:
+                    results.append(self._fetch_season(tmdb_id, season))
+                except Exception as err:  # noqa: BLE001
+                    errors.append(str(err))
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="automiss-tmdb") as pool:
+                futures = {pool.submit(self._fetch_season, tmdb_id, season): season for season in seasons}
+                for future in as_completed(futures):
+                    try:
+                        results.append(future.result())
+                    except Exception as err:  # noqa: BLE001
+                        errors.append(str(err))
+        now = time.time()
+        for season, episodes in results:
+            seasons_map[str(season)] = episodes
+            fetched_at[str(season)] = now
+        if errors:
+            raise _TmdbError("；".join(errors[:3]))
+
+    def seasons(self, tmdb_id: int, include_specials: bool = False, today: Optional[str] = None) -> Dict[int, List[dict]]:
+        """返回 季号 -> 该季集列表，只按需刷新过期或缺失的季。"""
         key = str(tmdb_id)
+        now = time.time()
+        today = today or date.today().isoformat()
         entry = self._cache.get(key)
-        if not entry or not self._fresh(entry):
-            entry = self._fetch(tmdb_id)
+        if not isinstance(entry, dict) or self._details_stale(entry, now):
+            entry = self._refresh_details(tmdb_id, entry)
             self._cache[key] = entry
-        entry["used_at"] = time.time()
+        wanted = self._wanted_seasons(entry, include_specials, today)
+        if wanted:
+            latest = max(wanted)
+            seasons_map = entry.setdefault("seasons", {})
+            fetched_at = entry.setdefault("season_fetched_at", {})
+            todo = [
+                season for season in wanted
+                if str(season) not in seasons_map
+                or now - float(fetched_at.get(str(season)) or 0) >= self._season_ttl(entry, season, latest)
+            ]
+            if todo:
+                self._fetch_seasons(tmdb_id, entry, todo)
+        entry["used_at"] = now
         self._dirty = True
         result: Dict[int, List[dict]] = {}
-        for season_text, episodes in (entry.get("seasons") or {}).items():
-            season = _parse_int(season_text)
-            if season is None or not isinstance(episodes, list):
-                continue
-            result[season] = [episode for episode in episodes if isinstance(episode, dict)]
+        seasons_map = entry.get("seasons") or {}
+        for season in wanted:
+            raw_episodes = seasons_map.get(str(season)) or []
+            result[season] = [item for item in (_episode_entry(raw) for raw in raw_episodes) if item]
         return result
 
     def save(self) -> None:
-        """清理长期未使用的缓存条目并写回缓存文件。"""
+        """清理长期未使用的缓存条目并原子写回缓存文件。"""
         if not self._dirty:
             return
         now = time.time()
@@ -374,39 +547,51 @@ class _TmdbClient:
         try:
             self._cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._cache_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._cache, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(self._cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             tmp.replace(self._cache_file)
             self._dirty = False
         except OSError as err:
             logger.warning(f"缺集自动订阅：TMDB 缓存保存失败：{err}")
 
     def close(self) -> None:
-        """释放 TMDB 客户端。"""
-        if self._api is not None and hasattr(self._api, "close"):
-            try:
-                self._api.close()
-            except Exception as err:  # noqa: BLE001
-                logger.debug(f"缺集自动订阅：TMDB 客户端关闭失败：{err}")
+        """释放 TMDB 客户端及各工作线程的季客户端。"""
+        for client in [self._api, *self._extra_clients]:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as err:  # noqa: BLE001
+                    logger.debug(f"缺集自动订阅：TMDB 客户端关闭失败：{err}")
         self._api = None
+        self._extra_clients = []
 
 
-def _build_subscription_index(subscriptions: List[Any]) -> Dict[Tuple[str, str, Optional[int]], Any]:
-    """按 (媒体来源, 媒体 ID, 季号) 建立订阅索引。"""
-    index: Dict[Tuple[str, str, Optional[int]], Any] = {}
+def _build_subscription_index(
+    subscriptions: List[Any],
+) -> Dict[Tuple[str, str, Optional[int]], Tuple[str, Optional[int]]]:
+    """按 (媒体来源, 媒体 ID, 季号) 建立轻量订阅索引，只保留状态与缺口集数，不持有订阅对象。"""
+    index: Dict[Tuple[str, str, Optional[int]], Tuple[str, Optional[int]]] = {}
     for subscription in subscriptions:
         source = _plain(getattr(subscription, "media_source", None)).lower()
         media_id = _plain(getattr(subscription, "media_id", None))
         if not source or not media_id:
             continue
         season = _parse_int(getattr(subscription, "season", None))
-        index.setdefault((source, media_id, season), subscription)
+        state = _plain(getattr(subscription, "state", None))
+        lack = _parse_int(getattr(subscription, "lack_episode", None))
+        index.setdefault((source, media_id, season), (state, lack))
     return index
 
 
-def _subscription_state_text(subscription: Any) -> str:
+def _subscription_state_text(value: Any) -> str:
     """生成订阅状态文字，如「订阅中，缺 3 集」。"""
-    state = SUBSCRIPTION_STATES.get(_plain(getattr(subscription, "state", None)), "已订阅")
-    lack = _parse_int(getattr(subscription, "lack_episode", None))
+    if isinstance(value, tuple):
+        raw_state, raw_lack = (value + (None, None))[:2] if len(value) < 2 else (value[0], value[1])
+    else:
+        raw_state = getattr(value, "state", None)
+        raw_lack = getattr(value, "lack_episode", None)
+    state = SUBSCRIPTION_STATES.get(_plain(raw_state), "已订阅")
+    lack = _parse_int(raw_lack)
     return f"{state}，缺 {lack} 集" if lack else state
 
 
@@ -468,7 +653,7 @@ class AutoMissSubscribe(_PluginBase):
     plugin_name = "缺集自动订阅"
     plugin_desc = "扫描 Emby 媒体库剧集缺集（对照 TMDB 已播集数），自动为缺集且未订阅的季创建 MoviePilot 订阅，页面展示缺集明细、订阅状态与运行日志。"
     plugin_icon = "Emby_A.png"
-    plugin_version = PLUGIN_VERSION
+    plugin_version = "1.1.0"
     plugin_label = "媒体库,Emby,缺集,订阅"
     plugin_author = "uaena112"
     author_url = "https://github.com/uaena112"
@@ -615,10 +800,16 @@ class AutoMissSubscribe(_PluginBase):
         return Response(success=True, message="已刷新", data={"running": self._is_running()})
 
     def api_clear_log(self) -> Response:
-        """清空运行日志文件。"""
+        """清空运行日志文件；与写入日志共用锁，并兼容日志尚未生成/目录不存在的情况。"""
         try:
-            path = self.get_data_path() / LOG_FILE
-            path.write_text("", encoding="utf-8")
+            with self._log_lock:
+                path = self.get_data_path() / LOG_FILE
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists():
+                    with path.open("w", encoding="utf-8"):
+                        pass
+                else:
+                    path.touch()
             return Response(success=True, message="已清空运行日志", data={})
         except OSError as err:
             return Response(success=False, message=f"清空日志失败：{err}", data={})
@@ -647,8 +838,7 @@ class AutoMissSubscribe(_PluginBase):
             config = self._config
             errors: List[str] = []
             readers = self._build_readers(errors)
-            subscriptions = self._load_subscriptions()
-            sub_index = _build_subscription_index(subscriptions)
+            sub_index = self._load_subscription_index()
             tmdb = _TmdbClient(self.get_data_path() / TMDB_CACHE_FILE)
             today = date.today().isoformat()
             stats: Dict[str, Any] = {
@@ -678,6 +868,12 @@ class AutoMissSubscribe(_PluginBase):
                         break
                     if collection == "movies":
                         continue
+                    # 整库一次分页读取单集建立索引，避免逐剧请求 Emby；不支持时自动回退逐剧读取
+                    episode_map: Optional[Dict[str, Dict[int, set]]] = None
+                    try:
+                        episode_map = _library_episode_map(reader, lib_id)
+                    except Exception as err:  # noqa: BLE001
+                        self._log("WARN", f"媒体库「{lib_name}」整库单集索引失败，回退为逐剧读取：{err}")
                     try:
                         series_iter = reader.iter_items(lib_id, "Series", "Path,ProviderIds,ProductionYear")
                         for raw in series_iter:
@@ -687,7 +883,7 @@ class AutoMissSubscribe(_PluginBase):
                                 reader=reader, raw=raw, lib_name=lib_name,
                                 config=config, sub_index=sub_index, tmdb=tmdb, today=today,
                                 stats=stats, rows=rows, errors=errors,
-                                new_counter=new_counter,
+                                new_counter=new_counter, episode_map=episode_map,
                             )
                     except Exception as err:  # noqa: BLE001
                         errors.append(f"扫描媒体库「{lib_name}」失败：{err}")
@@ -695,12 +891,14 @@ class AutoMissSubscribe(_PluginBase):
 
             aborted = stop_event.is_set()
             duration = round(time.time() - started, 1)
+            rows_total = len(rows)
             result = {
                 "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "duration_seconds": duration,
                 "aborted": aborted,
                 "stats": stats,
-                "rows": rows,
+                "rows": rows[:MAX_RESULT_ROWS],
+                "rows_total": rows_total,
                 "errors": errors[:200],
             }
             self._save_result(result)
@@ -735,15 +933,16 @@ class AutoMissSubscribe(_PluginBase):
         raw: dict,
         lib_name: str,
         config: Dict[str, Any],
-        sub_index: Dict[Tuple[str, str, Optional[int]], Any],
+        sub_index: Dict[Tuple[str, str, Optional[int]], Tuple[str, Optional[int]]],
         tmdb: _TmdbClient,
         today: str,
         stats: Dict[str, Any],
         rows: List[dict],
         errors: List[str],
         new_counter: List[int],
+        episode_map: Optional[Dict[str, Dict[int, set]]] = None,
     ) -> None:
-        """检查一部剧的缺集并按配置创建订阅。"""
+        """检查一部剧的各季并按配置创建订阅。"""
         title = str(raw.get("Name") or "").strip()
         year = str(raw.get("ProductionYear") or "").strip()
         tmdb_id = _provider_tmdb_id(raw)
@@ -753,22 +952,34 @@ class AutoMissSubscribe(_PluginBase):
             stats["unmatched"] += 1
             return
         try:
-            seasons = tmdb.seasons(tmdb_id)
+            seasons = tmdb.seasons(
+                tmdb_id,
+                include_specials=bool(config.get("include_specials")),
+                today=today,
+            )
         except Exception as err:  # noqa: BLE001
             stats["tmdb_failed"] += 1
             errors.append(f"TMDB 读取《{title}》失败：{err}")
             self._log("WARN", f"TMDB 读取《{title}》（ID {tmdb_id}）失败：{err}")
             return
-        try:
-            episodes = reader.series_episodes(str(raw.get("Id") or ""))
-        except Exception as err:  # noqa: BLE001
-            errors.append(f"读取《{title}》单集失败：{err}")
-            self._log("WARN", f"读取《{title}》单集失败：{err}")
+        if not seasons:
             return
-        have = _episode_index(episodes)
+        series_id = str(raw.get("Id") or "")
+        have = episode_map.get(series_id) if episode_map is not None else None
+        if have is None:
+            # 整库索引不可用（或该剧在 Emby 中确实没有单集）时，回退为逐剧读取
+            try:
+                episodes = reader.series_episodes(series_id)
+            except Exception as err:  # noqa: BLE001
+                errors.append(f"读取《{title}》单集失败：{err}")
+                self._log("WARN", f"读取《{title}》单集失败：{err}")
+                return
+            have = _episode_index(episodes)
 
+        subscribe_all = config.get("subscribe_scope") == "all"
+        min_missing = _parse_int(config.get("min_missing")) or 1
         for season in sorted(seasons):
-            if season == 0 and not config["include_specials"]:
+            if season == 0 and not config.get("include_specials"):
                 continue
             season_eps = seasons[season]
             aired = [ep for ep in season_eps if _is_aired(str(ep.get("air_date") or ""), today)]
@@ -776,11 +987,12 @@ class AutoMissSubscribe(_PluginBase):
                 continue
             have_set = have.get(season, set())
             missing = sorted({ep["episode"] for ep in aired if ep["episode"] not in have_set})
-            if len(missing) < int(config["min_missing"]):
+            if not subscribe_all and len(missing) < min_missing:
                 continue
 
-            stats["missing_seasons"] += 1
-            stats["missing_episodes"] += len(missing)
+            if missing:
+                stats["missing_seasons"] += 1
+                stats["missing_episodes"] += len(missing)
             row: Dict[str, Any] = {
                 "title": title,
                 "year": year,
@@ -794,7 +1006,7 @@ class AutoMissSubscribe(_PluginBase):
                 "have": len(aired) - len(missing),
                 "state": "未订阅",
                 "action": "未订阅",
-                "message": "",
+                "message": "" if missing or not subscribe_all else "无缺集，按「订阅全部已播季」处理",
             }
             existing = None
             # MediaSource.TMDB 的稳定值为 "themoviedb"，同时兼容旧快照里的 "tmdb"
@@ -825,7 +1037,8 @@ class AutoMissSubscribe(_PluginBase):
                 stats["new_subscriptions"] += 1
                 row["state"] = f"已创建订阅（ID {sid}）"
                 row["action"] = "已自动订阅"
-                self._log("INFO", f"已自动订阅：《{title}》第 {season} 季缺 {len(missing)} 集（订阅 ID {sid}）")
+                detail = f"缺 {len(missing)} 集" if missing else "无缺集，全部季订阅"
+                self._log("INFO", f"已自动订阅：《{title}》第 {season} 季{detail}（订阅 ID {sid}）")
             else:
                 stats["subscribe_failures"] += 1
                 row["action"] = "订阅失败"
@@ -891,21 +1104,20 @@ class AutoMissSubscribe(_PluginBase):
         return [name for name, conf in (configs or {}).items() if str(getattr(conf, "type", "")).lower() == "emby"]
 
     @staticmethod
-    def _load_subscriptions() -> List[Any]:
-        """读取 MoviePilot 的全部订阅快照（只读）。"""
+    def _load_subscription_index() -> Dict[Tuple[str, str, Optional[int]], Tuple[str, Optional[int]]]:
+        """逐页读取订阅并只保留轻量索引，避免把全部订阅对象常驻内存。"""
+        index: Dict[Tuple[str, str, Optional[int]], Tuple[str, Optional[int]]] = {}
         try:
             from app.sdk import queries
 
-            items: List[Any] = []
             for page in range(1, MAX_SUBSCRIPTION_PAGES + 1):
                 result = queries.list_subscriptions(page={"page": page, "count": SUBSCRIPTION_PAGE_SIZE})
-                items.extend(result.items)
+                index.update(_build_subscription_index(result.items))
                 if not result.has_next:
                     break
-            return items
         except Exception as err:  # noqa: BLE001
             logger.warning(f"缺集自动订阅：读取订阅失败：{err}")
-            return []
+        return index
 
     def _queue_scan(self) -> bool:
         """把扫描交给宿主调度器执行一次。"""
@@ -929,7 +1141,7 @@ class AutoMissSubscribe(_PluginBase):
             path = self._result_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(result, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             tmp.replace(path)
         except OSError as err:
             logger.warning(f"缺集自动订阅：保存结果失败：{err}")
@@ -963,9 +1175,11 @@ class AutoMissSubscribe(_PluginBase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if len(lines) > MAX_LOG_LINES:
-                    path.write_text("\n".join(lines[-MAX_LOG_LINES:]) + "\n", encoding="utf-8")
+                # 体积超过阈值时才裁剪，避免每条日志都整文件读回内存
+                if path.stat().st_size > 64 * 1024:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if len(lines) > MAX_LOG_LINES:
+                        path.write_text("\n".join(lines[-MAX_LOG_LINES:]) + "\n", encoding="utf-8")
         except OSError:
             pass
 

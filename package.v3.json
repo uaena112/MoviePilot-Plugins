@@ -3,7 +3,7 @@
     "name": "缺集自动订阅",
     "description": "扫描 Emby 媒体库剧集缺集（对照 TMDB 已播集数），自动为缺集且未订阅的季创建 MoviePilot 订阅；页面展示缺集明细、订阅状态与运行日志。",
     "labels": "媒体库,Emby,缺集,订阅",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Emby_A.png",
     "author": "uaena112",
     "level": 1,
@@ -11,6 +11,7 @@
     "release": true,
     "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/README.md",
     "history": {
+      "v1.1.0": "新增订阅范围（仅缺集季/全部已播季）；修复清空日志；TMDB 按季缓存并发与 Emby 整库索引提速；精简缓存、订阅索引与结果明细降低内存占用。",
       "v1.0.0": "首次发布：扫描 Emby 剧集缺集、自动创建订阅，详情页展示缺集明细、订阅状态与运行日志。"
     }
   }
