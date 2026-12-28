@@ -470,9 +470,9 @@ class AutoMissSubscribe(_PluginBase):
     plugin_icon = "Emby_A.png"
     plugin_version = PLUGIN_VERSION
     plugin_label = "媒体库,Emby,缺集,订阅"
-    plugin_author = "AutoMissSubscribe"
-    author_url = "https://github.com/"
-    plugin_config_prefix = "automissubscribe_"
+    plugin_author = "uaena112"
+    author_url = "https://github.com/uaena112"
+    plugin_config_prefix = "automisssubscribe_"
     plugin_order = 61
     auth_level = 1
 
