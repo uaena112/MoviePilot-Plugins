@@ -63,3 +63,22 @@
 
 `/api/v1/plugin/AutoMissSubscribe/...`：`POST /scan`、`POST /refresh`、`POST /clear_log`、`GET /report`。
 数据目录：`config/plugins/automisssubscribe/`（`result.json`、`history.log`、`tmdb_cache.json`）。
+
+---
+
+# 每日签到（MoviePilot V3 插件，DailyCheckIn）
+
+每天定时为 **re0.me**（普通签到 / 赌狗签到）与 **115 网盘**（枫叶签到）签到；结果通过 MoviePilot 原生通知渠道推送，Cookie 失效会提醒，替换 Cookie 保存即恢复，详情页支持 115 扫码登录直接更新 Cookie。
+
+- 插件 ID：`DailyCheckIn`
+- 插件目录：`plugins.v3/dailycheckin/`
+- 版本：1.0.0
+- 作者：uaena112
+- 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，不依赖 Playwright）
+- 完整说明见 [plugins.v3/dailycheckin/README.md](plugins.v3/dailycheckin/README.md)
+
+## 简介
+
+1. re0.me 普通签到与赌狗签到互相独立（赌狗默认关闭，会消耗积分），走 Next.js Server Action 接口并自动探测 action ID；需配置代理与完整 Cookie（含 `cf_clearance`，与代理出口 IP、UA 一致）。
+2. 115 枫叶签到使用安卓端 Cookie（含 `UID`），可在详情页点「115 扫码登录」用手机 115 App 扫码自动获取。
+3. 每次签到通过 `post_message` 发原生通知；Cookie 失效时详情页告警并通知修复方法，粘贴新 Cookie 保存即恢复，无需重启。

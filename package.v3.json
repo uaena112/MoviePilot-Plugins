@@ -14,5 +14,20 @@
       "v1.1.0": "新增订阅范围（仅缺集季/全部已播季）；修复清空日志；TMDB 按季缓存并发与 Emby 整库索引提速；精简缓存、订阅索引与结果明细降低内存占用。",
       "v1.0.0": "首次发布：扫描 Emby 剧集缺集、自动创建订阅，详情页展示缺集明细、订阅状态与运行日志。"
     }
+  },
+  "DailyCheckIn": {
+    "name": "每日签到",
+    "description": "每天定时为 re0.me（普通签到 / 赌狗签到）与 115 网盘（枫叶签到）签到；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。",
+    "labels": "签到,115,re0,通知",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/signin.png",
+    "author": "uaena112",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "release": true,
+    "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/plugins.v3/dailycheckin/README.md",
+    "history": {
+      "v1.0.0": "首次发布：re0.me 普通签到 + 赌狗签到（独立开关）、115 枫叶签到；原生通知；Cookie 失效告警与替换即恢复；115 扫码登录；详情页结果、扫码卡片与日志。"
+    }
   }
 }

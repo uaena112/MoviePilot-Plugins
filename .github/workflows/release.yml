@@ -15,59 +15,53 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Read plugin metadata
-        id: meta
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          meta = json.load(open("package.v3.json", encoding="utf-8"))["AutoMissSubscribe"]
-          v = meta["version"]
-          tag = f"AutoMissSubscribe_v{v}"
-          print(f"version={v}")
-          print(f"tag={tag}")
-          print(f"asset={tag.lower()}.zip")
-          print(f"dir={tag.split('_')[0].lower()}")
-          PY
-
-      - name: Build plugin zip
-        env:
-          ASSET: ${{ steps.meta.outputs.asset }}
-          DIR: ${{ steps.meta.outputs.dir }}
-        run: |
-          set -e
-          python3 - <<'PY'
-          import os, zipfile
-          from pathlib import Path
-          root = Path("plugins.v3") / os.environ["DIR"]
-          asset = os.environ["ASSET"]
-          files = sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
-          if not files:
-              raise SystemExit(f"no files under {root}")
-          with zipfile.ZipFile(asset, "w", zipfile.ZIP_DEFLATED) as zf:
-              for p in files:
-                  zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
-          print("built", asset, [p.relative_to(root).as_posix() for p in files])
-          PY
-
-      - name: Create or update GitHub Release
+      - name: Build and publish plugin releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          ASSET: ${{ steps.meta.outputs.asset }}
-          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          set -e
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET" --clobber
-          else
-            gh release create "$TAG" "$ASSET" \
-              --title "缺集自动订阅 v${VERSION}" \
-              --notes "MoviePilot V3 插件「缺集自动订阅」v${VERSION}：扫描 Emby 剧集缺集并自动创建订阅，详情页展示缺集明细、订阅状态与运行日志。" \
-              --latest
-          fi
-          # 清理早期名字不规范的附件，避免混淆
-          for old in automissubscribe_v1.0.0.zip; do
-            if [ "$old" != "$ASSET" ]; then
-              gh release delete-asset "$TAG" "$old" --yes >/dev/null 2>&1 || true
-            fi
-          done
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, zipfile
+          from pathlib import Path
+
+          pkgs = json.load(open("package.v3.json", encoding="utf-8"))
+
+          for pid, meta in pkgs.items():
+              if not meta.get("release"):
+                  continue
+              version = meta["version"]
+              name = meta.get("name") or pid
+              desc = meta.get("description") or ""
+              tag = f"{pid}_v{version}"
+              # 资产名 = 插件 ID 全小写 + "_版本.zip"；zip 根为插件目录内文件
+              asset = f"{tag.lower()}.zip"
+              root = Path("plugins.v3") / pid.lower()
+
+              if not root.is_dir():
+                  raise SystemExit(f"[{pid}] 插件源码目录不存在：{root}")
+              files = sorted(
+                  p for p in root.rglob("*")
+                  if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+              )
+              if not files:
+                  raise SystemExit(f"[{pid}] 目录为空：{root}")
+
+              with zipfile.ZipFile(asset, "w", zipfile.ZIP_DEFLATED) as zf:
+                  for p in files:
+                      zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+              print(f"[{pid}] built {asset}: {[p.relative_to(root).as_posix() for p in files]}")
+
+              view = subprocess.run(["gh", "release", "view", tag], capture_output=True, text=True)
+              if view.returncode == 0:
+                  # 版本号未变时覆盖上传，保证资产与仓库源码一致
+                  subprocess.run(["gh", "release", "upload", tag, asset, "--clobber"], check=True)
+                  print(f"[{pid}] updated release {tag}")
+              else:
+                  subprocess.run([
+                      "gh", "release", "create", tag, asset,
+                      "--title", f"{name} v{version}",
+                      "--notes", f"MoviePilot V3 插件「{name}」v{version}：{desc}",
+                      "--latest",
+                  ], check=True)
+                  print(f"[{pid}] created release {tag}")
+          PY
