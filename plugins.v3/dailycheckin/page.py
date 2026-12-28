@@ -57,6 +57,14 @@ def _textarea(model: str, label: str, hint: str = "", rows: int = 3, md: int = 1
     return _col([{"component": "VTextarea", "props": props}], cols=12, md=md)
 
 
+def _select(model: str, label: str, items: List[dict], hint: str = "", md: int = 4) -> dict:
+    """生成下拉选择列。"""
+    props: Dict[str, Any] = {"model": model, "label": label, "items": items}
+    if hint:
+        props.update({"hint": hint, "persistent-hint": True})
+    return _col([{"component": "VSelect", "props": props}], cols=12, md=md)
+
+
 def _section(title: str) -> dict:
     """生成分组标题行。"""
     return _row(_col([{
@@ -94,13 +102,34 @@ def build_form() -> List[dict]:
                         "persistent-hint": True,
                     },
                 }], cols=12, md=4)),
+                _row(_select(
+                    "retry_times",
+                    "失败自动重试次数",
+                    [
+                        {"title": "不重试", "value": 0},
+                        {"title": "1 次", "value": 1},
+                        {"title": "2 次", "value": 2},
+                        {"title": "3 次", "value": 3},
+                    ],
+                    "签到出现错误（网络异常 / 接口 409 等）时自动重试，每次间隔 3 秒；Cookie 失效、已签到不重试",
+                    md=4,
+                )),
 
                 _section("re0.me 签到"),
                 _row(
-                    _switch("re0_normal", "普通签到（每日签到）", md=3),
-                    _switch("re0_gambler", "赌狗签到（会消耗积分，默认关闭）", md=3),
-                    _text("re0_proxy", "代理地址", "站点常态化屏蔽大陆 IP，必须填 HTTP 代理，例如 http://127.0.0.1:7890", md=3),
-                    _text("re0_ua", "User-Agent", "需与导出 Cookie 的浏览器一致（cf_clearance 绑定 IP 与 UA），留空用默认值", md=3),
+                    _select(
+                        "re0_mode",
+                        "re0.me 签到类型（每天只能签一种）",
+                        [
+                            {"title": "关闭", "value": "off"},
+                            {"title": "普通签到（每日签到）", "value": "normal"},
+                            {"title": "赌狗签到（消耗积分）", "value": "gambler"},
+                        ],
+                        "站点限制：普通签到与赌狗签到每天只能签一种，这里三选一；默认普通签到",
+                        md=4,
+                    ),
+                    _text("re0_proxy", "代理地址", "站点常态化屏蔽大陆 IP，必须填 HTTP 代理，例如 http://127.0.0.1:7890", md=4),
+                    _text("re0_ua", "User-Agent", "需与导出 Cookie 的浏览器一致（cf_clearance 绑定 IP 与 UA），留空用默认值", md=4),
                 ),
                 _row(
                     _textarea(
@@ -131,8 +160,9 @@ def build_form() -> List[dict]:
                         "variant": "tonal",
                         "text": (
                             "re0.me 签到走「Cookie + Server Action」纯 HTTP 请求，不依赖 Playwright；"
-                            "普通签到与赌狗签到是同一个接口的不同参数（普通 [false]，赌狗 [true]，赌狗会消耗积分），两个开关互相独立。"
+                            "普通签到与赌狗签到是同一个接口的不同参数（普通 [false]，赌狗 [true]，赌狗会消耗积分），站点限制每天只能签一种，所以这里三选一。"
                             "115 枫叶签到使用安卓端 Cookie 调 points_sign 接口。"
+                            "签到失败（网络异常 / 409 等）会按设置的次数自动重试，间隔 3 秒；"
                             "签到结果会通过 MoviePilot 原生通知渠道发送；任一站点 Cookie 失效时会在详情页顶部提示并按同一渠道通知，"
                             "替换 Cookie 保存后立即恢复。"
                         ),
@@ -180,7 +210,7 @@ def _cookie_alerts(state: dict, flags: dict) -> List[dict]:
             + " 在下方「115 扫码登录」用手机 115 App 扫码并确认即可自动更新，或在设置里替换「115 Cookie」保存。"
         )
         out.append(_alert("error", text))
-    if not flags.get("has_re0_cookie") and (flags.get("re0_normal") or flags.get("re0_gambler")):
+    if not flags.get("has_re0_cookie") and flags.get("re0_mode") in ("normal", "gambler"):
         out.append(_alert("warning", "尚未配置 re0 Cookie，re0 签到会失败。请到「设置」中填写。"))
     if not flags.get("has_p115_cookie") and flags.get("p115_enabled"):
         out.append(_alert("warning", "尚未配置 115 Cookie，可在下方「115 扫码登录」扫码获取，或到「设置」中填写。"))
