@@ -27,7 +27,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.0.3"
 RESULT_FILE = "result.json"
 STATE_FILE = "state.json"
 QR_FILE = "qr_session.json"
@@ -221,6 +221,28 @@ def _make_client(proxy: str = "", timeout: float = 30.0) -> httpx.Client:
 # ----------------------------------------------------------------------------
 
 
+def _merge_cookie_header(base_cookie: str, client: httpx.Client) -> str:
+    """把 base Cookie 与客户端 Cookie 罐里站点下发的 Cookie 合并（同名以新下发为准）。"""
+    parts: Dict[str, str] = {}
+    order: List[str] = []
+    for chunk in (base_cookie or "").split(";"):
+        name, sep, value = chunk.strip().partition("=")
+        if sep and name.strip() and name.strip() not in parts:
+            parts[name.strip()] = value.strip()
+            order.append(name.strip())
+    try:
+        for cookie in client.cookies.jar:
+            name = str(cookie.name or "").strip()
+            if not name:
+                continue
+            if name not in parts:
+                order.append(name)
+            parts[name] = str(cookie.value or "")
+    except Exception:  # noqa: BLE001 - 读取 Cookie 罐失败时退回原 Cookie
+        pass
+    return "; ".join(f"{name}={parts[name]}" for name in order)
+
+
 def _re0_base_headers(ua: str, cookie: str) -> Dict[str, str]:
     """re0.me 通用请求头。"""
     return {
@@ -293,7 +315,7 @@ def re0_discover_action(
 
 
 def _parse_re0_flight(text: str) -> Optional[Dict[str, Any]]:
-    """从 Next.js RSC 流中找出包含 error / response 的 `1:{...}` 结果行。"""
+    """从 Next.js RSC 流中找出包含 error / response / success / code 的 `1:{...}` 结果行。"""
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line or ":" not in line or not line[0].isdigit():
@@ -306,7 +328,19 @@ def _parse_re0_flight(text: str) -> Optional[Dict[str, Any]]:
             obj = json.loads(rest)
         except ValueError:
             continue
-        if isinstance(obj, dict) and ("error" in obj or "response" in obj):
+        if isinstance(obj, dict) and (
+            "error" in obj or "response" in obj or "success" in obj or "code" in obj
+        ):
+            return obj
+    body = (text or "").strip()
+    if body.startswith("{"):
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and (
+            "error" in obj or "response" in obj or "success" in obj or "code" in obj
+        ):
             return obj
     return None
 
@@ -318,15 +352,18 @@ def _re0_snippet(text: str, limit: int = 160) -> str:
 
 
 def _re0_parse_conflict(text: str) -> Dict[str, Any]:
-    """解析 HTTP 409：今日已签过、站点更新导致 Server Action 过期（可重试），或其它业务冲突。"""
+    """解析 HTTP 409：今日已签过、安全验证 / Server Action 过期（可重试），或其它业务冲突。"""
     obj = _parse_re0_flight(text)
     message = ""
     description = ""
+    code = ""
     if isinstance(obj, dict):
+        code = str(obj.get("code") or "").strip()
         err = obj.get("error")
         if isinstance(err, dict):
             message = str(err.get("message") or "").strip()
             description = str(err.get("description") or "").strip()
+            code = code or str(err.get("code") or "").strip()
         elif err is not None:
             message = str(err).strip()
         else:
@@ -335,14 +372,29 @@ def _re0_parse_conflict(text: str) -> Dict[str, Any]:
                 message = str(resp.get("message") or resp.get("msg") or "").strip()
             elif resp is not None:
                 message = str(resp).strip()
+            if not message and not description:
+                message = str(obj.get("message") or obj.get("msg") or "").strip()
     if message or description:
         detail = "：".join(p for p in (message, description) if p)
+        if code:
+            detail = f"{detail}（{code}）"
     else:
         detail = _re0_snippet(text, 120)
     combined = f"{message} {description} {text or ''}".strip()
+    low = combined.lower()
+    if (
+        code.lower() in ("action_token_invalid", "invalid_action_token", "invalid_server_action")
+        or "安全验证已更新" in combined
+        or "请重试" in message
+        or "please retry" in low
+    ):
+        return _result(
+            STATUS_ERROR,
+            f"re0.me 安全验证已更新（{code or 'action_token_invalid'}）：{detail or '站点要求重试'}",
+            kind="stale_action",
+        )
     if any(word in combined for word in ("已经签到", "已签到", "已经参与", "已完成", "明天再来")):
         return _result(STATUS_ALREADY, detail or "今日已签到")
-    low = combined.lower()
     if "server action" in low or "older or newer deployment" in low or "failed to find" in low:
         return _result(
             STATUS_ERROR,
@@ -394,6 +446,22 @@ def _re0_parse_response(status_code: int, text: str) -> Dict[str, Any]:
         if message and description and message not in description:
             detail = f"{message}：{description}"
         return _result(STATUS_ERROR, detail, kind="api_error", code=code)
+
+    if obj.get("success") is False:
+        message = str(obj.get("message") or obj.get("msg") or "").strip()
+        code = str(obj.get("code") or "").strip()
+        combined = f"{message} {code}".lower()
+        if code.lower() == "action_token_invalid" or "安全验证已更新" in message or "请重试" in message:
+            return _result(
+                STATUS_ERROR,
+                f"re0.me 安全验证已更新（{code or 'action_token_invalid'}）：{message or '站点要求重试'}",
+                kind="stale_action",
+            )
+        if any(word in message for word in ("已经签到", "已签到", "已经参与", "明天再来")):
+            return _result(STATUS_ALREADY, message)
+        if "登录" in combined or code in ("401", "403"):
+            return _result(STATUS_INVALID, message or "re0.me Cookie 已失效", kind="need_login")
+        return _result(STATUS_ERROR, message or f"re0.me 返回失败（code={code or '未知'}）", kind="api_error", code=code)
 
     response = obj.get("response")
     if isinstance(response, dict):
@@ -658,7 +726,7 @@ class DailyCheckIn(_PluginBase):
     plugin_name = "每日签到"
     plugin_desc = "每天定时为 re0.me（普通签到 / 赌狗签到，每天只能签一种）与 115 网盘（枫叶签到）签到，失败可按配置自动重试（次数与间隔可调）；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/signin.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_label = "签到,115,re0,通知"
     plugin_author = "uaena112"
     author_url = "https://github.com/uaena112"
@@ -1012,9 +1080,16 @@ class DailyCheckIn(_PluginBase):
                     result = error
                 else:
                     use_action = action_id or RE0_DEFAULT_ACTION
-                    if action_id and attempt == 1:
-                        self._log("INFO", f"re0.me 签到接口已探测（next-action={action_id[:8]}…）")
-                    result = re0_checkin(client, cookie, ua, use_action, gambler=gambler)
+                    if attempt == 1:
+                        if action_id:
+                            self._log("INFO", f"re0.me 签到接口已探测（next-action={action_id[:8]}…）")
+                        else:
+                            self._log(
+                                "WARN",
+                                "未能从 re0.me 页面探测到 action ID，回退内置默认值（若站点已更新会返回 409 action_token_invalid）",
+                            )
+                    # 首页 / chunk 可能通过 Set-Cookie 下发新的安全验证 cookie，POST 时一并带上
+                    result = re0_checkin(client, _merge_cookie_header(cookie, client), ua, use_action, gambler=gambler)
             finally:
                 client.close()
             if result.get("status") != STATUS_ERROR:
