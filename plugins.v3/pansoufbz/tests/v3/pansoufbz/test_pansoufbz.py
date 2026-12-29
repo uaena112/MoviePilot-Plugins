@@ -181,11 +181,11 @@ class TestHelpers(unittest.TestCase):
     def test_keyword(self):
         self.assertEqual(
             plugin_module._build_keyword({"name": "示例剧", "year": "2024", "type": "电视剧", "season": 2}, True),
-            "示例剧 2024 S02",
+            "示例剧 S02",
         )
         self.assertEqual(
             plugin_module._build_keyword({"name": "示例电影", "year": "2024", "type": "电影"}, True),
-            "示例电影 2024",
+            "示例电影",
         )
 
     def test_extract_115(self):
@@ -209,6 +209,12 @@ class TestHelpers(unittest.TestCase):
         ]
         ranked = plugin_module._rank_candidates(candidates, sub, True, True)
         self.assertEqual([row["shareCode"] for row in ranked], ["c3"])
+
+    def test_keyword_ladder(self):
+        item = {"name": "示例剧", "type": "电视剧", "season": 2}
+        self.assertEqual(plugin_module._keyword_ladder(item, True), ["示例剧 S02", "示例剧"])
+        self.assertEqual(
+            plugin_module._keyword_ladder({"name": "示例电影", "type": "电影"}, True), ["示例电影"])
 
     def test_split_endpoints(self):
         self.assertEqual(
@@ -291,6 +297,20 @@ class TestFlow(unittest.TestCase):
 
         result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
         self.assertEqual(result["stats"]["replaced"], 1)
+
+    def test_abort_when_endpoint_blocked(self):
+        def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
+            raise plugin_module._HttpError("被网关拦截（HTTP 403）")
+
+        plugin_module._request_json = fake
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, notify=False))
+        plugin.run_sync()
+        result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("盘搜不可用", result["errors"][0])
+        self.assertFalse((plugin.get_data_path() / plugin_module.STATE_FILE).exists()
+                         and json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text())["items"])
 
     def test_form_and_page(self):
         plugin = plugin_module.PanSouFBZ()

@@ -36,7 +36,7 @@
 | FBZ | 每轮最多处理订阅数 | 防止一次打太多请求，默认 20 |
 | FBZ | 分享失效自动换新链接 | 关掉就只记录失效不处理 |
 | 匹配 | 严格匹配 | 年份或季与订阅不一致直接淘汰；不确定时再放宽 |
-| 匹配 | 关键词带季标记 | 剧集会拼成 `名称 年份 S02` |
+| 匹配 | 关键词带季标记 | 剧集第 2 季起拼成 `名称 S02`；年份不放进关键词（放进去会搜不到），交给打分判定 |
 | 匹配 | 套用订阅的包含/排除/分辨率规则 | 复用 MP 订阅里已配的 `include`/`exclude`/`resolution` |
 | 匹配 | 最低分线 | 标题命中 4 分，年份 +2，季 +2，合集 +1，近 120 天 +1 |
 
@@ -52,16 +52,33 @@
 
 ## 盘搜（PanSou）侧准备
 
-公开实例不保证稳定，推荐自建（一条命令）：
+公开实例不保证稳定（实测会出现 403 拦截页、404、504），**强烈建议自建**。飞牛 / NAS 上直接建项目，粘这段：
 
-```bash
-docker run -d --name pansou -p 8888:8888 \
-  -v pansou-cache:/app/cache \
-  -e CACHE_ENABLED=true -e ASYNC_PLUGIN_ENABLED=true \
-  ghcr.io/fish2018/pansou:latest
+```yaml
+services:
+  pansou:
+    image: ghcr.io/fish2018/pansou-web:latest
+    container_name: pansou
+    restart: unless-stopped
+    ports:
+      - "18111:80"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./cache:/app/cache
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
 ```
 
-然后「盘搜地址」填 `http://NAS_IP:8888`。项目地址：<https://github.com/fish2018/pansou>。
+`pansou-web` 是前后端一体包，网页在 80 端口；要搜 TG 源再补 `PROXY=socks5://代理地址:端口`。纯后端包是 `ghcr.io/fish2018/pansou:latest`，端口 8888，接口是 `/api/search`。
+
+建好后「盘搜地址」填 `http://NAS_IP:18111`（web 包）或 `http://NAS_IP:8888`（后端包），两个包接口路径一致。项目地址：<https://github.com/fish2018/pansou>。
 
 插件按 `POST /api/search`（`kw`、`res=merge`、`cloud_types=["115"]`，可选 `channels`/`plugins`）调用，兼容裸返回与 `{code,message,data:{...}}` 包装两种形态，并会从 `merged_by_type.115` 或 `results[].links[]` 里提取 115 链接与提取码。
 
@@ -73,6 +90,9 @@ docker run -d --name pansou -p 8888:8888 \
 1. 自建盘搜（推荐），地址填 `http://NAS_IP:8888`；
 2. 「盘搜地址」里多填几个可用实例，逗号分隔，插件会按顺序自动降级并记住可用的那个；
 3. 「盘搜代理」填本地代理（如 `http://192.168.1.2:7890`）。
+
+**`N 个 115 候选均未通过匹配` / `0 个候选`**
+说明盘搜这条关键词确实没搜到 115 分享，或者搜到但标题/年份/季对不上。v1.0.2 起剧集会先用 `名称 S02` 搜，没结果自动退回 `名称` 再搜一次。
 
 插件能识别这种 HTML 拦截页，报错会直接写明「被网关拦截」，不会伪装成"没有资源"。另外整轮一条都搜不成功时会立即中止，只报一条错，不会每个订阅刷一条。
 

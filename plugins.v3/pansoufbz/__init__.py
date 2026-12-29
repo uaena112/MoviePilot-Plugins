@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.0.2"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -367,6 +367,17 @@ class PanSouClient:
                 return {"status": "unknown"}
             raise
 
+    def ensure_ready(self) -> None:
+        """开工前确认盘搜能返回 JSON；不可用时抛一条明确错误，避免整轮逐个订阅刷屏。"""
+        try:
+            health = self.health()
+            if str(health.get("status") or "").lower() not in ("", "unknown"):
+                return
+        except _HttpError:
+            pass
+        # 没有健康接口（或健康接口被拦）：用一次真实搜索确认链路
+        self.search_115("测试")
+
     def search_115(self, keyword: str) -> List[dict]:
         """搜索并只返回 115 网盘候选（url/password/note/datetime）。"""
         payload: Dict[str, Any] = {"kw": keyword, "res": "merge", "src": "all"}
@@ -507,16 +518,27 @@ def _sub_key(item: dict) -> str:
 
 
 def _build_keyword(item: dict, include_season: bool) -> str:
-    """按订阅拼盘搜关键词：标题 + 年份（+ 季标记）。"""
-    parts = [str(item.get("name") or "").strip()]
-    year = str(item.get("year") or "").strip()
-    if year:
-        parts.append(year)
+    """按订阅拼盘搜关键词：标题（+ 季标记）。年份不放进关键词，交给匹配打分，否则会搜不到资源。"""
+    name = str(item.get("name") or "").strip()
+    if not name:
+        return ""
     if include_season and item.get("type") == "电视剧" and item.get("season"):
         season = int(item["season"])
-        if season > 0:
-            parts.append(f"S{season:02d}")
-    return " ".join(part for part in parts if part).strip()
+        if season > 1:
+            return f"{name} S{season:02d}"
+    return name
+
+
+def _keyword_ladder(item: dict, include_season: bool) -> List[str]:
+    """关键词降级阶梯：先带季标记搜，没结果再用纯标题搜。"""
+    ladder: List[str] = []
+    first = _build_keyword(item, include_season)
+    if first:
+        ladder.append(first)
+    name = str(item.get("name") or "").strip()
+    if name and name not in ladder:
+        ladder.append(name)
+    return ladder
 
 
 def _score_candidate(
@@ -591,6 +613,20 @@ def _score_candidate(
         except ValueError:
             pass
     return score, "，".join(reason)
+
+
+def _search_ladder(client: Any, ladder: List[str]) -> Tuple[List[dict], str]:
+    """按关键词阶梯依次搜索，返回第一个有结果的候选列表与命中的关键词。"""
+    hits: List[dict] = []
+    used = ladder[0]
+    for index, kw in enumerate(ladder):
+        if index:
+            time.sleep(0.3)
+        hits = client.search_115(kw)
+        used = kw
+        if hits:
+            break
+    return hits, used
 
 
 def _rank_candidates(
@@ -869,6 +905,10 @@ class PanSouFBZ(_PluginBase):
                 self._log("INFO", "没有可处理的订阅（全部已完结或已暂停）")
             state = self._load_state()
             pansou = PanSouClient(self._config)
+            try:
+                pansou.ensure_ready()
+            except Exception as err:  # noqa: BLE001 - 端点不可用时整轮中止，只报一条
+                raise RuntimeError(f"盘搜不可用：{err}") from err
             fbz = FbzClient(self._config)
             limit = int(self._config.get("max_items") or 20)
             processed = 0
@@ -884,13 +924,15 @@ class PanSouFBZ(_PluginBase):
                 if processed >= limit:
                     break
                 processed += 1
-                keyword = _build_keyword(item, bool(self._config.get("include_season")))
-                if not keyword:
+                ladder = _keyword_ladder(item, bool(self._config.get("include_season")))
+                if not ladder:
                     continue
+                keyword = ladder[0]
                 self._progress = f"搜索《{item.get('name')}》：{keyword}"
                 stats["searched"] += 1
+                candidates: List[dict] = []
                 try:
-                    candidates = pansou.search_115(keyword)
+                    candidates, keyword = _search_ladder(pansou, ladder)
                     stats["search_ok"] = stats.get("search_ok", 0) + 1
                 except Exception as err:  # noqa: BLE001
                     stats["failed"] += 1
@@ -971,6 +1013,10 @@ class PanSouFBZ(_PluginBase):
             state = self._load_state()
             now_ts = time.time()
             pansou = PanSouClient(self._config)
+            try:
+                pansou.ensure_ready()
+            except Exception as err:  # noqa: BLE001 - 端点不可用时整轮中止，只报一条
+                raise RuntimeError(f"盘搜不可用：{err}") from err
             for key, saved in list(state["items"].items()):
                 if stop.is_set():
                     errors.append("任务被中断")
@@ -1006,13 +1052,17 @@ class PanSouFBZ(_PluginBase):
                 if not self._config.get("replace_expired"):
                     continue
                 item = self._record_to_subscription(saved)
-                keyword = saved.get("keyword") or _build_keyword(item, bool(self._config.get("include_season")))
-                if not keyword:
+                ladder = _keyword_ladder(item, bool(self._config.get("include_season")))
+                old_keyword = str(saved.get("keyword") or "").strip()
+                if old_keyword and old_keyword not in ladder:
+                    ladder.insert(0, old_keyword)
+                if not ladder:
                     stats["failed"] += 1
                     continue
+                keyword = ladder[0]
                 self._progress = f"重搜《{saved.get('title')}》"
                 try:
-                    candidates = pansou.search_115(keyword)
+                    candidates, keyword = _search_ladder(pansou, ladder)
                     stats["search_ok"] = stats.get("search_ok", 0) + 1
                 except Exception as err:  # noqa: BLE001
                     stats["failed"] += 1
