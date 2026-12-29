@@ -5,6 +5,7 @@ on:
       - "hotfix/READY104"
 permissions:
   contents: write
+  workflows: write
 jobs:
   apply:
     runs-on: ubuntu-latest
@@ -17,17 +18,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
           exec > >(tee /tmp/last.log) 2>&1
+          set -x
           curl -fsSL -o /tmp/payload.zip "https://aka.doubaocdn.com/s/FqE0JZEtK0"
           unzip -o -q /tmp/payload.zip -d .
           find plugins.v3/pansoufbz -name '__pycache__' -type d -exec rm -rf {} +
-          rm -f .github/workflows/apply-psb104.yml hotfix/READY104
           python3 -c "import json;print('version', json.load(open('package.v3.json', encoding='utf-8'))['PanSouFBZ']['version'])"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q --cached .github/workflows/apply-psb104.yml hotfix/READY104 2>/dev/null || true
+          rm -f .github/workflows/apply-psb104.yml hotfix/READY104
           git add -A
-          git diff --cached --quiet || git commit -m "PanSouFBZ v1.0.4: 巡检以 FBZ 挂载全量为准，修正 lastError 漏判"
+          git commit -m "PanSouFBZ v1.0.4: 巡检以 FBZ 挂载全量为准，修正 lastError 漏判" || echo nothing-to-commit
           git push origin HEAD:main
           python3 - <<'PY'
           import json
@@ -47,18 +49,27 @@ jobs:
           with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as zf:
               for p in files:
                   zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
-          print('asset', asset, [p.relative_to(root).as_posix() for p in files])
+          print('asset', asset)
           tag = 'PanSouFBZ_v' + ver
           view = subprocess.run(['gh', 'release', 'view', tag], capture_output=True, text=True)
           if view.returncode == 0:
               subprocess.run(['gh', 'release', 'upload', tag, str(asset), '--clobber'], check=True)
               print('release updated', tag)
           else:
-              subprocess.run([
-                  'gh', 'release', 'create', tag, str(asset),
-                  '--title', name + ' v' + ver,
-                  '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc,
-                  '--latest',
-              ], check=True)
+              subprocess.run(['gh', 'release', 'create', tag, str(asset), '--title', name + ' v' + ver, '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc, '--latest'], check=True)
               print('release created', tag)
           PY
+      - name: Publish run log
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          D=$(mktemp -d)
+          git clone -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$D/r"
+          cd "$D/r"
+          git checkout -q -b chore-psb104 origin/chore/psb104
+          { echo "=== status: ${{ job.status }}"; cat /tmp/last.log 2>/dev/null; } > hotfix/last104.log
+          git add -A
+          git diff --cached --quiet || git commit -qm "diag: run log 1.0.4"
+          git push -q origin HEAD:chore/psb104
