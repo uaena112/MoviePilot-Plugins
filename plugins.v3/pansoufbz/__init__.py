@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.2"
+PLUGIN_VERSION = "1.0.3"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -195,6 +195,36 @@ def _season_markers(season: int) -> List[str]:
     return [
         f"s{season:02d}", f"s{season}", f"第{season}季", f"第{cn}季", f"{season}季",
     ]
+
+
+def _tmdb_meta(item: dict) -> Optional[dict]:
+    """直接用宿主 TMDB 取权威标题与年份；取不到返回 None，匹配退回订阅自身信息。"""
+    if str(item.get("media_source") or "tmdb") != "tmdb":
+        return None
+    media_id = str(item.get("media_id") or "").strip()
+    if not media_id.isdigit():
+        return None
+    try:
+        from app.modules.themoviedb.tmdbapi import TmdbApi
+        from app.schemas.types import MediaType
+
+        mtype = MediaType.TV if item.get("type") == "电视剧" else MediaType.MOVIE
+        info = TmdbApi().get_info(mtype, int(media_id))
+    except Exception as err:  # noqa: BLE001 - TMDB 不可用不影响入库
+        logger.warning(f"盘搜订阅入库：TMDB 查询 {media_id} 失败：{err}")
+        return None
+    if not info:
+        return None
+    date = str(info.get("release_date") or info.get("first_air_date") or "")
+    year = date[:4] if len(date) >= 4 and date[:4].isdigit() else ""
+    names = {
+        str(name).strip()
+        for name in [info.get("title"), info.get("name")] + list(info.get("names") or [])
+        if str(name or "").strip()
+    }
+    if not names:
+        return None
+    return {"names": names, "year": year or str(item.get("year") or "").strip()}
 
 
 def _share_code_from_url(url: str) -> str:
@@ -546,27 +576,44 @@ def _score_candidate(
     item: dict,
     strict: bool,
     use_rule: bool,
+    meta: Optional[dict] = None,
 ) -> Tuple[Optional[float], str]:
     """给候选打分；返回 (分数, 说明)，分数为 None 表示淘汰。"""
     note = str(candidate.get("note") or "")
     flat_note = _normalize_text(note)
-    flat_title = _compact_title(str(item.get("name") or ""))
-    if not flat_title:
+    flat_note_title = _compact_title(note)
+    sub_title = str(item.get("name") or "").strip()
+    titles = [title for title in ({sub_title} | set((meta or {}).get("names") or ())) if title]
+    if not titles:
         return None, "订阅标题为空"
-    if flat_title not in _compact_title(note):
+    matched = ""
+    for title in sorted(titles, key=len, reverse=True):
+        flat_title = _compact_title(title)
+        if flat_title and flat_title in flat_note_title:
+            matched = title
+            break
+    if not matched:
         return None, "标题不匹配"
 
     score = 4.0
-    reason = ["标题匹配"]
+    reason = ["标题匹配" if matched == sub_title else f"别名匹配 {matched}"]
 
-    year = str(item.get("year") or "").strip()
-    note_years = {match.group(0) for match in YEAR_RE.finditer(flat_note)}
-    if year and year.isdigit():
-        if year in flat_note:
+    wanted_years = {
+        int(value)
+        for value in (str((meta or {}).get("year") or "").strip(), str(item.get("year") or "").strip())
+        if value.isdigit()
+    }
+    note_years = {int(match.group(0)) for match in YEAR_RE.finditer(flat_note)}
+    if wanted_years:
+        if any(abs(found - wanted) <= 1 for found in note_years for wanted in wanted_years):
             score += 2.0
-            reason.append(f"年份匹配 {year}")
+            reason.append(f"年份匹配 {'/'.join(str(w) for w in sorted(wanted_years))}")
         elif strict and note_years:
-            return None, f"年份不符（资源 {'/'.join(sorted(note_years))}）"
+            found_text = "/".join(str(y) for y in sorted(note_years))
+            wanted_text = "/".join(str(w) for w in sorted(wanted_years))
+            return None, f"年份不符（资源 {found_text}，订阅 {wanted_text}）"
+        elif strict:
+            return None, "资源未标年份"
 
     if item.get("type") == "电视剧" and item.get("season") is not None:
         season = int(item["season"])
@@ -635,18 +682,27 @@ def _rank_candidates(
     strict: bool,
     use_rule: bool,
 ) -> List[dict]:
-    """打分排序，过滤掉不合适的候选。"""
+    """打分排序，过滤掉不合适的候选；同分时新帖优先。"""
+    meta = _tmdb_meta(item)
     scored: List[Tuple[float, dict]] = []
     for candidate in candidates:
-        score, reason = _score_candidate(candidate, item, strict, use_rule)
+        score, reason = _score_candidate(candidate, item, strict, use_rule, meta)
         if score is None:
             continue
         enriched = dict(candidate)
         enriched["score"] = score
         enriched["reason"] = reason
         scored.append((score, enriched))
-    scored.sort(key=lambda pair: (-pair[0], pair[1].get("datetime") or ""), reverse=False)
+    scored.sort(key=lambda pair: (-pair[0], -_timestamp(pair[1].get("datetime"))))
     return [entry for _, entry in scored]
+
+
+def _timestamp(value: Any) -> float:
+    """把盘搜的 datetime 转成时间戳，解析不了当最旧。"""
+    try:
+        return datetime.fromisoformat(str(value or "").replace("Z", "+00:00")).replace(tzinfo=None).timestamp()
+    except ValueError:
+        return 0.0
 
 
 # ----------------------------------------------------------------------

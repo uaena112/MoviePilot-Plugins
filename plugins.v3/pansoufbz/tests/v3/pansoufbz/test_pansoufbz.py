@@ -210,6 +210,36 @@ class TestHelpers(unittest.TestCase):
         ranked = plugin_module._rank_candidates(candidates, sub, True, True)
         self.assertEqual([row["shareCode"] for row in ranked], ["c3"])
 
+    def test_tmdb_year_and_alias(self):
+        sub = {"name": "悲惨世界", "year": "2026", "type": "电影",
+               "include": "", "exclude": "", "resolution": ""}
+        meta = {"names": {"悲惨世界", "孤星泪", "Les Misérables"}, "year": "2026"}
+        self.assertIsNone(plugin_module._score_candidate(
+            {"note": "悲惨世界 2012 1080p 内封中字"}, sub, True, True, meta)[0])
+        self.assertIsNone(plugin_module._score_candidate(
+            {"note": "悲惨世界 1080p 内封中字"}, sub, True, True, meta)[0])
+        score, reason = plugin_module._score_candidate(
+            {"note": "悲惨世界 2026 2160p 内封中字"}, sub, True, True, meta)
+        self.assertIsNotNone(score)
+        self.assertIn("2026", reason)
+        score, reason = plugin_module._score_candidate(
+            {"note": "孤星泪 2026 1080p"}, sub, True, True, meta)
+        self.assertIsNotNone(score)
+        self.assertIn("孤星泪", reason)
+        # 未标年份在非严格模式下仍按标题放行
+        self.assertIsNotNone(plugin_module._score_candidate(
+            {"note": "悲惨世界 1080p"}, sub, False, True, meta)[0])
+
+    def test_newer_first_on_tie(self):
+        sub = {"name": "示例剧", "year": "2024", "type": "电视剧",
+               "include": "", "exclude": "", "resolution": ""}
+        candidates = [
+            {"note": "示例剧 2024 1080p", "shareCode": "old", "datetime": "2025-01-01T00:00:00Z"},
+            {"note": "示例剧 2024 1080p 合集", "shareCode": "new", "datetime": "2026-12-20T00:00:00Z"},
+        ]
+        ranked = plugin_module._rank_candidates(candidates, sub, True, True)
+        self.assertEqual([row["shareCode"] for row in ranked][0], "new")
+
     def test_keyword_ladder(self):
         item = {"name": "示例剧", "type": "电视剧", "season": 2}
         self.assertEqual(plugin_module._keyword_ladder(item, True), ["示例剧 S02", "示例剧"])
