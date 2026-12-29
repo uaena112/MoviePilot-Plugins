@@ -1,4 +1,4 @@
-name: ping
+name: Apply DailyCheckIn 1.0.4
 on:
   push:
     paths:
@@ -6,7 +6,27 @@ on:
 permissions:
   contents: write
 jobs:
-  ping:
+  apply:
     runs-on: ubuntu-latest
     steps:
-      - run: echo ok
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch and bump metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name uaena112
+          git config user.email uaena112@users.noreply.github.com
+          git fetch origin main
+          git checkout -B main origin/main
+          cat hotfix/p1_a.b64 hotfix/p1_b.b64 hotfix/p1_c.b64 > /tmp/all.b64
+          base64 -d /tmp/all.b64 > /tmp/code.patch
+          git apply --verbose /tmp/code.patch
+          python3 hotfix/bump.py
+          rm -rf hotfix
+          git add -A
+          git commit -m 'DailyCheckIn v1.0.4: fix re0.me 409 action_token_invalid (hdh_sa_token)'
+          git push origin main
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/hotfix/dc104" || true
