@@ -3,7 +3,7 @@
 插件只做三件事：
 1. 读 MoviePilot 原生订阅，拼关键词去盘搜（PanSou）搜索 115 网盘分享；
 2. 把挑选出的分享链接交给 FBZ（videohack.shop）的 115 免转存接口 preview/import 入库；
-3. 定时巡检 FBZ 挂载列表，发现分享失效就重新搜索并换新链接入库。
+3. 定时巡检 FBZ 挂载列表，发现分享失效就重新搜索并调用 FBZ 原生替换接口原地换新链接。
 
 不下载、不改媒体文件、不依赖 Playwright。
 """
@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 from app.schemas import Response
 from app.sdk import queries
@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.5"
+PLUGIN_VERSION = "1.0.6"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -603,6 +603,16 @@ class FbzClient:
             {"links": links},
         )
 
+    def replace_mount(self, mount_id: str, link: str) -> dict:
+        """用新分享链接原地替换已有挂载（FBZ 原生替换接口，不新建挂载）。"""
+        return _request_json(
+            "POST",
+            self._url(f"/api/admin/storage/cloud115-share/mounts/{quote(str(mount_id), safe='')}/replace"),
+            self.timeout,
+            self._headers(),
+            {"link": link},
+        )
+
     def import_share(self, links: List[str]) -> dict:
         """导入分享并建立挂载。"""
         payload = {
@@ -1105,7 +1115,14 @@ class PanSouFBZ(_PluginBase):
                     self._log("INFO", f"《{item.get('name')}》：{len(candidates)} 个 115 候选均未通过匹配")
                     continue
                 self._progress = f"入库《{item.get('name')}》"
-                result = self._push_candidates(fbz, item, ranked, state, stop)
+                replace_mount_id = ""
+                if saved.get("status") in ("expired", "removed") and saved.get("mountId"):
+                    replace_mount_id = str(saved.get("mountId"))
+                result = self._push_candidates(
+                    fbz, item, ranked, state, stop,
+                    replace_key=key if replace_mount_id else None,
+                    replace_mount_id=replace_mount_id,
+                )
                 if result["ok"]:
                     stats["imported"] += 1
                     rows.append(self._row(item, keyword, "已入库", result["message"], result.get("shareCode") or ""))
@@ -1222,7 +1239,10 @@ class PanSouFBZ(_PluginBase):
                             rows.append({"title": title, "keyword": keyword, "action": "已失效·未纳管·重搜无资源",
                                          "message": f"{len(candidates)} 个候选均未通过匹配", "shareCode": ""})
                             continue
-                        result = self._push_candidates(fbz, virtual, ranked, state, stop)
+                        result = self._push_candidates(
+                            fbz, virtual, ranked, state, stop,
+                            replace_mount_id=str(entry.get("mountId") or ""),
+                        )
                         if result["ok"]:
                             stats["replaced"] += 1
                             rows.append({"title": title, "keyword": keyword, "action": "已失效·未纳管·已换新链接",
@@ -1288,7 +1308,10 @@ class PanSouFBZ(_PluginBase):
                     rows.append({"title": saved.get("title") or "", "keyword": keyword,
                                  "action": "重搜无资源", "message": "候选均未通过匹配", "shareCode": ""})
                     continue
-                result = self._push_candidates(fbz, item, ranked, state, stop, replace_key=key)
+                result = self._push_candidates(
+                    fbz, item, ranked, state, stop, replace_key=key,
+                    replace_mount_id=str(entry.get("mountId") or saved.get("mountId") or ""),
+                )
                 if result["ok"]:
                     stats["replaced"] += 1
                     rows.append({"title": saved.get("title") or "", "keyword": keyword,
@@ -1343,8 +1366,9 @@ class PanSouFBZ(_PluginBase):
         state: dict,
         stop: threading.Event,
         replace_key: Optional[str] = None,
+        replace_mount_id: str = "",
     ) -> Dict[str, Any]:
-        """按排序依次尝试候选：预览通过就导入，成功后记录映射。"""
+        """按排序依次尝试候选：预览通过就导入；换链时调用 FBZ 原生替换接口原地换，不新建挂载。"""
         tries = int(self._config.get("max_candidates") or 3)
         used = state.get("used_codes") or {}
         notes: List[str] = []
@@ -1371,6 +1395,24 @@ class PanSouFBZ(_PluginBase):
             if preview_item.get("shareState") not in (None, 1, "1"):
                 notes.append(f"{code} 分享状态异常：{preview_item.get('shareState')}")
                 continue
+            if replace_mount_id:
+                if preview_item.get("alreadyMounted"):
+                    notes.append(f"{code} 已被其他挂载占用")
+                    continue
+                try:
+                    replaced = fbz.replace_mount(replace_mount_id, link)
+                except Exception as err:  # noqa: BLE001
+                    notes.append(f"{code} 替换失败：{err}")
+                    continue
+                self._sleep(0.3)
+                replaced = replaced if isinstance(replaced, dict) else {}
+                mount_id = str(replaced.get("mountId") or replace_mount_id)
+                self._record(state, item, candidate, link, mount_id,
+                             str(replaced.get("libraryName") or ""), replace_key)
+                state.setdefault("used_codes", {})[code] = {"key": _sub_key(item), "at": _now_text()}
+                title = preview_item.get("shareTitle") or candidate.get("note") or ""
+                return {"ok": True, "duplicated": False, "shareCode": code,
+                        "message": f"已替换分享链接：{title}（{replaced.get('displayPath') or mount_id}）"}
             self._sleep(0.3)
             if preview_item.get("alreadyMounted"):
                 mount_id = str(preview_item.get("existingMountId") or "")

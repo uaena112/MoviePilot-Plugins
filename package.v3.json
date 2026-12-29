@@ -35,7 +35,7 @@
     "name": "盘搜订阅入库",
     "description": "读取 MoviePilot 原生订阅，定时调用盘搜（PanSou）搜索 115 网盘资源，推送到 FBZ 做 115 免转存分享入库；并定时巡检 FBZ 挂载，分享失效时自动重搜换链接，结果走原生通知。",
     "labels": "115,盘搜,FBZ,订阅,分享入库",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clouddisk.png",
     "author": "uaena112",
     "level": 1,
@@ -43,6 +43,7 @@
     "release": true,
     "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/plugins.v3/pansoufbz/README.md",
     "history": {
+      "v1.0.6": "换链接改为调用 FBZ 原生替换挂载接口原地换（POST /api/admin/storage/cloud115-share/mounts/{mountId}/replace），不再重新导入新建挂载，修复换链后 FBZ 里出现新旧两条挂载的问题。",
       "v1.0.5": "未纳管挂载也能闭环：反查订阅增加片名兜底（兼容豆瓣源、按集命名的剧集挂载）；仍无订阅但 FBZ 已判失效的，用挂载名拼临时条目重搜换链——有 tmdbid 走 TMDB 严格校验，没有则只认片名前缀+年份一致；未失效的未纳管挂载保持不动。",
       "v1.0.4": "巡检改为以 FBZ 挂载全量为准：不再只查插件自己入库的记录，mounts 里没纳管的挂载会按 displayPath 里的 tmdbid 反查订阅自动接管；修复 status 仍为 idle 但 lastError 标注分享失效/取消时被漏判的问题；详情页增加纳管/未纳管计数。",
       "v1.0.3": "用 MP 原生 TMDB 做年份与别名硬校验：资源年份与上映年不符直接淘汰（修复 2026 版订阅入库 2012 版分享），支持命中全部译名，资源未标年份时严格模式不再放行；同分候选改为新帖优先。",

@@ -156,6 +156,11 @@ def _fake_api(calls, search_results, mounts_rounds):
             return {"items": [{"ok": True, "normalizedUrl": link,
                                "shareCode": plugin_module._share_code_from_url(link),
                                "shareState": 1, "shareTitle": "示例剧", "alreadyMounted": False}]}
+        if "/mounts/" in url and url.endswith("/replace"):
+            mount_id = url.rsplit("/mounts/", 1)[1].rsplit("/replace", 1)[0]
+            code = plugin_module._share_code_from_url(payload["link"])
+            return {"mountId": mount_id, "shareCode": code, "status": "idle",
+                    "displayPath": f"115分享://{code} (示例剧 (2024))"}
         if url.endswith("/import-batch"):
             code = plugin_module._share_code_from_url(payload["links"][0])
             return {"created": 1, "duplicates": [], "failed": [],
@@ -361,6 +366,13 @@ class TestFlow(unittest.TestCase):
 
         result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
         self.assertEqual(result["stats"]["replaced"], 1)
+        self.assertEqual(state["items"]["tmdb:42:2"]["mountId"], "m-1")
+        replace_calls = [c for c in self.calls if str(c[1]).endswith("/mounts/m-1/replace")]
+        self.assertEqual(len(replace_calls), 1)
+        self.assertEqual(replace_calls[0][0], "POST")
+        self.assertEqual(replace_calls[0][2], {"link": "https://115cdn.com/s/bbb222?password=2222"})
+        # 换链只调替换接口，不再走 import-batch 新建挂载
+        self.assertEqual(len([c for c in self.calls if str(c[1]).endswith("/import-batch")]), 1)
 
     def test_check_adopts_foreign_mount(self):
         first = [{"url": "https://115cdn.com/s/ccc333", "password": "3333",
@@ -399,6 +411,8 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(result["stats"]["replaced"], 1)
         state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
         self.assertIn("ddd444", [v.get("shareCode") for v in state["items"].values()])
+        self.assertTrue(any(str(c[1]).endswith("/mounts/m-77/replace") for c in self.calls))
+        self.assertFalse(any(str(c[1]).endswith("/import-batch") for c in self.calls))
 
     def test_abort_when_endpoint_blocked(self):
         def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
