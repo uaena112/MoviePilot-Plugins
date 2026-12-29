@@ -246,6 +246,24 @@ class TestHelpers(unittest.TestCase):
         self.assertFalse(plugin_module._is_expired(
             {"status": "idle", "lastError": None, "expiredAt": None}, now))
 
+    def test_clean_mount_title(self):
+        self.assertEqual(plugin_module._clean_mount_title("凡人修仙传.S01E205.2160p.WEB-DL.H265.AAC.mp4"),
+                         "凡人修仙传")
+        self.assertEqual(plugin_module._clean_mount_title("不为人知的故事"), "不为人知的故事")
+
+    def test_match_sub_by_title(self):
+        subs = [{"name": "示例剧", "year": "2024", "media_id": "1234"}]
+        self.assertIsNotNone(plugin_module._match_sub_by_title(subs, "示例剧.S01E205.1080p.mp4", ""))
+        self.assertIsNone(plugin_module._match_sub_by_title(subs, "别的剧", ""))
+
+    def test_virtual_exact_title_requires_prefix(self):
+        item = {"name": "陌生剧", "year": "2025", "type": "", "media_source": "",
+                "media_id": "", "season": None, "exact_title": True}
+        self.assertIsNone(plugin_module._score_candidate(
+            {"note": "新版陌生剧 2025 1080p"}, item, True, True, None)[0])
+        self.assertIsNotNone(plugin_module._score_candidate(
+            {"note": "陌生剧 2025 1080p 内封字幕"}, item, True, True, None)[0])
+
     def test_newer_first_on_tie(self):
         sub = {"name": "示例剧", "year": "2024", "type": "电视剧",
                "include": "", "exclude": "", "resolution": ""}
@@ -364,6 +382,23 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(result["stats"]["managed"], 1)
         self.assertEqual(result["stats"]["unmanaged"], 1)
         self.assertEqual(result["stats"]["replaced"], 1)
+
+    def test_unmanaged_expired_retry(self):
+        first = [{"url": "https://115cdn.com/s/ddd444", "password": "4444",
+                  "note": "陌生剧 2025 1080p 内封字幕", "datetime": "2026-12-20T00:00:00Z"}]
+        mounts = [{"mountId": "m-77", "shareCode": "lost777", "status": "idle",
+                   "lastError": "分享已取消", "expiredAt": None,
+                   "displayPath": "115分享://lost777 (陌生剧 (2025) [tmdbid=999])"}]
+        plugin_module._request_json = _fake_api(self.calls, [first], [mounts])
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG))
+        plugin.run_check()
+        result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(result["stats"]["unmanaged"], 1)
+        self.assertEqual(result["stats"]["expired"], 1)
+        self.assertEqual(result["stats"]["replaced"], 1)
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        self.assertIn("ddd444", [v.get("shareCode") for v in state["items"].values()])
 
     def test_abort_when_endpoint_blocked(self):
         def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):

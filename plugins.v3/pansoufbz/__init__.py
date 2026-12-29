@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.4"
+PLUGIN_VERSION = "1.0.5"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -209,7 +209,9 @@ def _tmdb_meta(item: dict) -> Optional[dict]:
         from app.modules.themoviedb.tmdbapi import TmdbApi
         from app.schemas.types import MediaType
 
-        mtype = MediaType.TV if item.get("type") == "电视剧" else MediaType.MOVIE
+        mtype = MediaType.TV if item.get("type") == "电视剧" else (
+            MediaType.MOVIE if item.get("type") == "电影" else None
+        )
         info = TmdbApi().get_info(mtype, int(media_id))
     except Exception as err:  # noqa: BLE001 - TMDB 不可用不影响入库
         logger.warning(f"盘搜订阅入库：TMDB 查询 {media_id} 失败：{err}")
@@ -225,7 +227,12 @@ def _tmdb_meta(item: dict) -> Optional[dict]:
     }
     if not names:
         return None
-    return {"names": names, "year": year or str(item.get("year") or "").strip()}
+    kind = getattr(info.get("media_type"), "value", info.get("media_type"))
+    return {
+        "names": names,
+        "year": year or str(item.get("year") or "").strip(),
+        "type": str(kind or ""),
+    }
 
 
 def _share_code_from_url(url: str) -> str:
@@ -297,6 +304,54 @@ def _parse_display_path(text: str) -> Tuple[str, str, str]:
         year = year_hit.group(1)
         title = re.sub(r"\(\d{4}\)", "", title).strip()
     return tmdbid, year, title
+
+
+def _clean_mount_title(title: str) -> str:
+    """从挂载展示名里剥掉扩展名、集数和画质标记，得到片名。"""
+    text = str(title or "")
+    text = re.sub(r"\.(mp4|mkv|ts|avi|rmvb|mov|flv|iso|m2ts)$", "", text, flags=re.I)
+    text = re.sub(r"[.．]?[Ss]\d{1,2}[Ee]\d{1,4}.*$", "", text)
+    text = re.sub(r"[.．]?第\d+[集话期].*$", "", text)
+    text = re.sub(
+        r"[.．]?(2160p|1080p|720p|480p|4k|8k|web-?dl|webrip|bluray|h\.?26[45]|aac|dts).*$",
+        "", text, flags=re.I,
+    )
+    return text.strip(" .-_·")
+
+
+def _match_sub_by_title(subs: List[dict], title: str, year: str) -> Optional[dict]:
+    """按片名兜底反查订阅，解决豆瓣源 media_id 不是 tmdbid、或挂载名带集数的情况。"""
+    flat = _compact_title(_clean_mount_title(title))
+    if not flat:
+        return None
+    for sub in subs:
+        sub_flat = _compact_title(str(sub.get("name") or ""))
+        if not sub_flat:
+            continue
+        if not (flat == sub_flat or flat.startswith(sub_flat) or sub_flat.startswith(flat)):
+            continue
+        sub_year = str(sub.get("year") or "").strip()
+        if year and sub_year and sub_year != year:
+            continue
+        return sub
+    return None
+
+
+def _virtual_subscription(entry: dict) -> Optional[dict]:
+    """未纳管挂载失效时，用 displayPath 里的信息凑一个临时条目去重搜。"""
+    tmdbid, year, title = _parse_display_path(entry.get("displayPath") or "")
+    name = _clean_mount_title(title)
+    if not name:
+        return None
+    return {
+        "name": name,
+        "year": year,
+        "type": "",
+        "media_source": "tmdb" if tmdbid else "",
+        "media_id": tmdbid,
+        "season": None,
+        "exact_title": not tmdbid,
+    }
 
 
 def _mount_title(entry: dict) -> Tuple[str, str]:
@@ -618,12 +673,19 @@ def _score_candidate(
     titles = [title for title in ({sub_title} | set((meta or {}).get("names") or ())) if title]
     if not titles:
         return None, "订阅标题为空"
+    exact = bool(item.get("exact_title"))
     matched = ""
     for title in sorted(titles, key=len, reverse=True):
         flat_title = _compact_title(title)
-        if flat_title and flat_title in flat_note_title:
-            matched = title
-            break
+        if not flat_title:
+            continue
+        if exact:
+            if not flat_note_title.startswith(flat_title):
+                continue
+        elif flat_title not in flat_note_title:
+            continue
+        matched = title
+        break
     if not matched:
         return None, "标题不匹配"
 
@@ -1102,6 +1164,7 @@ class PanSouFBZ(_PluginBase):
                 str(saved.get("shareCode") or ""): saved
                 for saved in state["items"].values() if saved.get("shareCode")
             }
+            baseline_keys = set(state["items"])
             now_ts = time.time()
             pansou = PanSouClient(self._config)
             try:
@@ -1129,13 +1192,45 @@ class PanSouFBZ(_PluginBase):
                     key, saved = self._adopt_mount(entry, subs)
                     if saved is None:
                         stats["unmanaged"] += 1
-                        if _is_expired(entry, now_ts):
-                            stats["expired"] += 1
-                            title, detail = _mount_title(entry)
-                            rows.append({"title": title, "keyword": "", "action": "已失效·未纳管",
-                                         "message": detail, "shareCode": code,
-                                         "mountId": entry.get("mountId") or ""})
-                            self._log("WARN", f"挂载 {code} 已失效但未纳入管理：{title}")
+                        if not _is_expired(entry, now_ts):
+                            continue
+                        stats["expired"] += 1
+                        title, detail = _mount_title(entry)
+                        rows.append({"title": title, "keyword": "", "action": "已失效·未纳管",
+                                     "message": detail, "shareCode": code,
+                                     "mountId": entry.get("mountId") or ""})
+                        self._log("WARN", f"挂载 {code} 已失效但未纳入管理：{title}")
+                        virtual = _virtual_subscription(entry)
+                        if not self._config.get("replace_expired") or virtual is None:
+                            continue
+                        ladder = _keyword_ladder(virtual, bool(self._config.get("include_season")))
+                        if not ladder:
+                            continue
+                        keyword = ladder[0]
+                        try:
+                            candidates, keyword = _search_ladder(pansou, ladder)
+                            stats["search_ok"] = stats.get("search_ok", 0) + 1
+                        except Exception as err:  # noqa: BLE001
+                            stats["failed"] += 1
+                            errors.append(f"未纳管《{title}》重搜失败：{err}")
+                            self._log("WARN", f"未纳管《{title}》重搜失败：{err}")
+                            continue
+                        candidates = [c for c in candidates if c.get("shareCode") != code]
+                        ranked = _rank_candidates(candidates, virtual, True, bool(self._config.get("use_sub_rule")))
+                        if not ranked:
+                            stats["failed"] += 1
+                            rows.append({"title": title, "keyword": keyword, "action": "已失效·未纳管·重搜无资源",
+                                         "message": f"{len(candidates)} 个候选均未通过匹配", "shareCode": ""})
+                            continue
+                        result = self._push_candidates(fbz, virtual, ranked, state, stop)
+                        if result["ok"]:
+                            stats["replaced"] += 1
+                            rows.append({"title": title, "keyword": keyword, "action": "已失效·未纳管·已换新链接",
+                                         "message": result["message"], "shareCode": result.get("shareCode") or ""})
+                        else:
+                            stats["failed"] += 1
+                            rows.append({"title": title, "keyword": keyword, "action": "已失效·未纳管·换链失败",
+                                         "message": result["message"], "shareCode": ""})
                         continue
                     state["items"][key] = saved
                     stats["managed"] += 1
@@ -1204,7 +1299,9 @@ class PanSouFBZ(_PluginBase):
                     rows.append({"title": saved.get("title") or "", "keyword": keyword,
                                  "action": "换链接失败", "message": result["message"], "shareCode": ""})
             seen = {str(entry.get("shareCode") or "") for entry in items}
-            for saved in state["items"].values():
+            for key, saved in state["items"].items():
+                if key not in baseline_keys:
+                    continue
                 code = str(saved.get("shareCode") or "")
                 if not code or code in seen or saved.get("status") == "expired":
                     continue
@@ -1410,9 +1507,13 @@ class PanSouFBZ(_PluginBase):
         tmdbid, _, title = _parse_display_path(entry.get("displayPath") or "")
         if not tmdbid:
             return None, None
-        target = next(
-            (sub for sub in subs if str(sub.get("media_id") or "") == tmdbid), None
-        )
+        target = None
+        if tmdbid:
+            target = next(
+                (sub for sub in subs if str(sub.get("media_id") or "") == tmdbid), None
+            )
+        if target is None:
+            target = _match_sub_by_title(subs, title, "")
         if target is None:
             return None, None
         key = _sub_key(target)
