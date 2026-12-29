@@ -1,0 +1,12 @@
+name: ping
+on:
+  push:
+    paths:
+      - hotfix/READY
+permissions:
+  contents: write
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
