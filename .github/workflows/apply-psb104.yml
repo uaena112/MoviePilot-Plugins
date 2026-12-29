@@ -5,7 +5,6 @@ on:
       - "hotfix/READY104"
 permissions:
   contents: write
-  workflows: write
 jobs:
   apply:
     runs-on: ubuntu-latest
@@ -20,32 +19,25 @@ jobs:
         run: |
           exec > >(tee /tmp/last.log) 2>&1
           set -x
+          set -e
           curl -fsSL -o /tmp/payload.zip "https://aka.doubaocdn.com/s/FqE0JZEtK0"
           unzip -o -q /tmp/payload.zip -d .
           find plugins.v3/pansoufbz -name '__pycache__' -type d -exec rm -rf {} +
           python3 -c "import json;print('version', json.load(open('package.v3.json', encoding='utf-8'))['PanSouFBZ']['version'])"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rm -q --cached .github/workflows/apply-psb104.yml hotfix/READY104 2>/dev/null || true
-          rm -f .github/workflows/apply-psb104.yml hotfix/READY104
           git add -A
-          git commit -m "PanSouFBZ v1.0.4: 巡检以 FBZ 挂载全量为准，修正 lastError 漏判" || echo nothing-to-commit
+          git diff --cached --quiet || git commit -m "PanSouFBZ v1.0.4: 巡检以 FBZ 挂载全量为准，修正 lastError 漏判"
+          git log --oneline -3
           git push origin HEAD:main
           python3 - <<'PY'
-          import json
-          import subprocess
-          import zipfile
+          import json, subprocess, zipfile
           from pathlib import Path
           node = json.load(open('package.v3.json', encoding='utf-8'))['PanSouFBZ']
-          ver = node['version']
-          name = node['name']
-          desc = node['description']
+          ver, name, desc = node['version'], node['name'], node['description']
           root = Path('plugins.v3/pansoufbz')
           asset = Path('/tmp/pansoufbz_v%s.zip' % ver)
-          files = sorted(
-              p for p in root.rglob('*')
-              if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'
-          )
+          files = sorted(p for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
           with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as zf:
               for p in files:
                   zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
