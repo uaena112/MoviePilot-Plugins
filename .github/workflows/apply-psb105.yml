@@ -1,0 +1,76 @@
+name: Apply PanSouFBZ 1.0.5
+on:
+  push:
+    paths:
+      - "hotfix/READY105"
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply payload, bump, publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          exec > >(tee /tmp/last.log) 2>&1
+          curl -fsSL -o /tmp/payload.zip "https://aka.doubaocdn.com/s/HAEpyUKgTb"
+          unzip -o -q /tmp/payload.zip -d .
+          python3 -c "import json;print('version', json.load(open('package.v3.json', encoding='utf-8'))['PanSouFBZ']['version'])"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "PanSouFBZ v1.0.5: 未纳管挂载兜底重搜换链"
+          git push origin HEAD:main
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import zipfile
+          from pathlib import Path
+          node = json.load(open('package.v3.json', encoding='utf-8'))['PanSouFBZ']
+          ver = node['version']
+          name = node['name']
+          desc = node['description']
+          root = Path('plugins.v3/pansoufbz')
+          asset = Path('/tmp/pansoufbz_v%s.zip' % ver)
+          files = sorted(
+              p for p in root.rglob('*')
+              if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'
+          )
+          with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for p in files:
+                  zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+          print('asset', asset, [p.relative_to(root).as_posix() for p in files])
+          tag = 'PanSouFBZ_v' + ver
+          view = subprocess.run(['gh', 'release', 'view', tag], capture_output=True, text=True)
+          if view.returncode == 0:
+              subprocess.run(['gh', 'release', 'upload', tag, str(asset), '--clobber'], check=True)
+              print('release updated', tag)
+          else:
+              subprocess.run([
+                  'gh', 'release', 'create', tag, str(asset),
+                  '--title', name + ' v' + ver,
+                  '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc,
+                  '--latest',
+              ], check=True)
+              print('release created', tag)
+          PY
+      - name: Publish run log
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          D=$(mktemp -d)
+          git clone -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$D/r"
+          cd "$D/r"
+          git checkout -q -b chore-psb105 origin/chore/psb105
+          cp /tmp/last.log hotfix/last105.log 2>/dev/null || echo "no log captured" > hotfix/last105.log
+          git add -A
+          git diff --cached --quiet || git commit -qm "diag: run log 1.0.5"
+          git push -q origin HEAD:chore/psb105
