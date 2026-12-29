@@ -9,46 +9,74 @@ jobs:
   apply:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Apply patch, bump metadata, publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          git config user.name uaena112
-          git config user.email uaena112@users.noreply.github.com
-          git fetch origin main
-          git checkout -B main origin/main
-          cat hotfix/p1_a.b64 hotfix/p1_b.b64 hotfix/p1_c.b64 > /tmp/all.b64
-          base64 -d /tmp/all.b64 > /tmp/code.patch
+          set -e
+          exec > >(tee /tmp/last.log) 2>&1
+          mkdir -p /tmp/p
+          B="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/hotfix/dc104/hotfix"
+          curl -fsSL -o /tmp/p/a.b64 "$B/p1_a.b64"
+          curl -fsSL -o /tmp/p/b.b64 "$B/p1_b.b64"
+          curl -fsSL -o /tmp/p/c.b64 "$B/p1_c.b64"
+          curl -fsSL -o /tmp/p/bump.py "$B/bump.py"
+          cat /tmp/p/a.b64 /tmp/p/b.b64 /tmp/p/c.b64 | base64 -d > /tmp/code.patch
           git apply --verbose /tmp/code.patch
-          python3 hotfix/bump.py
-          rm -rf hotfix
+          python3 /tmp/p/bump.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m 'DailyCheckIn v1.0.4: fix re0.me 409 action_token_invalid (hdh_sa_token)'
-          git push origin main
+          git diff --cached --quiet || git commit -m "DailyCheckIn v1.0.4: 修复 re0.me 409 action_token_invalid（hdh_sa_token）"
+          git push origin HEAD:main
           python3 - <<'PY'
-          import json, zipfile, subprocess
+          import json
+          import subprocess
+          import zipfile
           from pathlib import Path
           node = json.load(open('package.v3.json', encoding='utf-8'))['DailyCheckIn']
-          ver = node['version']; name = node['name']; desc = node['description']
+          ver = node['version']
+          name = node['name']
+          desc = node['description']
           root = Path('plugins.v3/dailycheckin')
           asset = Path('/tmp/dailycheckin_v%s.zip' % ver)
-          files = sorted(p for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
+          files = sorted(
+              p for p in root.rglob('*')
+              if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'
+          )
           with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as zf:
               for p in files:
                   zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+          print('asset', asset, [p.relative_to(root).as_posix() for p in files])
           tag = 'DailyCheckIn_v' + ver
-          view = subprocess.run(['gh', 'release', 'view', tag], capture_output=True)
+          view = subprocess.run(['gh', 'release', 'view', tag], capture_output=True, text=True)
           if view.returncode == 0:
               subprocess.run(['gh', 'release', 'upload', tag, str(asset), '--clobber'], check=True)
+              print('release updated', tag)
           else:
-              subprocess.run(['gh', 'release', 'create', tag, str(asset),
-                              '--title', name + ' v' + ver,
-                              '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc,
-                              '--latest'], check=True)
-          print('release ok', tag)
+              subprocess.run([
+                  'gh', 'release', 'create', tag, str(asset),
+                  '--title', name + ' v' + ver,
+                  '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc,
+                  '--latest',
+              ], check=True)
+              print('release created', tag)
           PY
-          gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/hotfix/dc104" || true
+      - name: Publish run log
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          D=$(mktemp -d)
+          git clone -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$D/r"
+          cd "$D/r"
+          git checkout -q -b hotfix-dc origin/hotfix/dc104
+          cp /tmp/last.log hotfix/last.log 2>/dev/null || echo "no log captured" > hotfix/last.log
+          git add -A
+          git diff --cached --quiet || git commit -qm "diag: run log"
+          git push -q origin HEAD:hotfix/dc104
