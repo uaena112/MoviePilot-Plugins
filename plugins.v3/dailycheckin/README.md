@@ -4,7 +4,7 @@
 
 - 插件 ID：`DailyCheckIn`
 - 插件目录：`plugins.v3/dailycheckin/`（插件 ID 全小写）
-- 版本：1.0.3
+- 版本：1.0.4
 - 作者：uaena112
 - 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，**不依赖 Playwright / 无头浏览器**）
 - 无第三方 Python 依赖（仅使用 `httpx`，MoviePilot 自带）
@@ -27,14 +27,14 @@
 
 ## 二、安装
 
-1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.3.zip` 手动安装）。
+1. MoviePilot V3 插件市场添加本仓库 `https://github.com/uaena112/MoviePilot-Plugins`，搜索「每日签到」安装（或直接下载 Release 资产 `dailycheckin_v1.0.4.zip` 手动安装）。
 2. 启用插件 → 填写配置 → 保存。
 3. 在插件详情页点「立即签到」验证结果（或勾选「保存后立即签到一次」）。
 
 ### 发布机制
 
 - 索引位于 `package.v3.json`（`release: true`、`system_version: ">=3.0.0"`），源码位于 `plugins.v3/dailycheckin/`。
-- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.3` 并上传资产 `dailycheckin_v1.0.3.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
+- 推送到 main 后由 `.github/workflows/release.yml` 自动创建 Tag `DailyCheckIn_v1.0.4` 并上传资产 `dailycheckin_v1.0.4.zip`（zip 根为插件文件，`__init__.py` 在最外层）。
 - MoviePilot 优先从 Release 安装，失败时回退到仓库内 `plugins.v3/dailycheckin/` 文件列表安装。
 
 ## 三、配置项
@@ -79,6 +79,15 @@
 数据目录：`config/plugins/dailycheckin/`，包含 `result.json`（最近结果）、`state.json`（Cookie 失效标记与摘要，不存明文）、`qr_session.json`（扫码会话）、`history.log`（运行日志，超过 64KB 裁剪到最近 300 行）。
 
 ## 六、更新记录
+
+### v1.0.4
+
+- 修复 re0.me 持续 409 `action_token_invalid`（“安全验证已更新，请重试”）的**真正原因**：站点签到 Server Action 要求带上 Cookie `hdh_sa_token`（安全验证令牌），该令牌由 GET 首页时服务端重新签发。插件此前把用户 Cookie 里的旧令牌原样发出，且首页探测不是文档导航请求，拿不到新令牌，因此每次都被拒。
+- 首页 GET 改为标准文档导航请求（`upgrade-insecure-requests`、`sec-fetch-dest/mode/site/user`），让站点正常签发安全验证令牌并写入客户端 Cookie 罐。
+- Cookie 统一交给客户端 Cookie 罐管理：写入用户 Cookie 时会**丢弃旧的 `hdh_sa_token`**，签到 POST 自动携带本次新签发的令牌。
+- 日志新增诊断：打印已获取的 Cookie 名（不含值）与「安全验证 token 是否获取」；取不到时提示检查代理出口 IP 与 UA。
+- 安全验证类失败不再空等重试间隔，直接重新获取令牌后立即重试；全部重试仍被拒时给出可执行提示（出口 IP 与 UA 需与抓 Cookie 时一致，或重新登录整份替换 Cookie）。
+- 新增 HTTP 428（`action_token_required`）识别。
 
 ### v1.0.3
 

@@ -19,7 +19,7 @@
     "name": "每日签到",
     "description": "每天定时为 re0.me（普通签到 / 赌狗签到，每天只能签一种）与 115 网盘（枫叶签到）签到，失败可按配置自动重试；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。",
     "labels": "签到,115,re0,通知",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/signin.png",
     "author": "uaena112",
     "level": 1,
@@ -27,6 +27,7 @@
     "release": true,
     "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/plugins.v3/dailycheckin/README.md",
     "history": {
+      "v1.0.4": "修复 re0.me 持续 409 action_token_invalid：签到必须携带 GET 首页新签发的安全验证 Cookie hdh_sa_token，插件改为文档导航请求首页获取令牌、丢弃旧令牌并由 Cookie 罐自动携带；日志打印 Cookie 名与令牌获取状态；新增 428 识别，安全验证失败立即重试并给出出口 IP/UA 提示。",
       "v1.0.3": "修复 re0.me 返回 409（action_token_invalid /「安全验证已更新，请重试」）：正确解析扁平 JSON 响应体，将其识别为可重试的安全验证过期并重新探测 action；探测时合并站点 Set-Cookie 新下发的安全 Cookie；探测失败回退默认 action 时输出告警日志。",
       "v1.0.2": "新增「重试间隔（秒）」配置（1~600 秒，默认 10 秒，替代原先固定的 3 秒）；失败自动重试次数与间隔均可在设置页与配置中调整。",
       "v1.0.1": "re0.me 签到改为三选一单选（关闭 / 普通签到 / 赌狗签到，兼容旧配置）；新增「失败自动重试次数」设置（0~3 次，间隔 3 秒，Cookie 失效不重试）；修复签到返回 409：识别 Server Action 过期并在重试时重新探测 action，非过期 409 把站点响应体写入日志；探测 action 时禁用缓存并加时间戳绕开 CDN 旧资源。",

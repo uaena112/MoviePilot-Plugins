@@ -72,7 +72,7 @@
 
 - 插件 ID：`DailyCheckIn`
 - 插件目录：`plugins.v3/dailycheckin/`
-- 版本：1.0.3
+- 版本：1.0.4
 - 作者：uaena112
 - 适用：MoviePilot V3 / V3 Lite（纯 HTTP 请求，不依赖 Playwright）
 - 完整说明见 [plugins.v3/dailycheckin/README.md](plugins.v3/dailycheckin/README.md)

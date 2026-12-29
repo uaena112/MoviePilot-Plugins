@@ -27,7 +27,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.3"
+PLUGIN_VERSION = "1.0.4"
 RESULT_FILE = "result.json"
 STATE_FILE = "state.json"
 QR_FILE = "qr_session.json"
@@ -57,6 +57,11 @@ RE0_DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 )
+# re0.me 登录态 / 安全验证 Cookie（来自站点实际下发的 Cookie 名）
+# hdh_sa_token 是 Server Action 的「安全验证」令牌：每次 GET 首页由服务端重新下发，
+# 签到 POST 必须带上本次最新的一份，否则站点返回 409 action_token_invalid（安全验证已更新，请重试）
+RE0_SA_TOKEN_COOKIE = "hdh_sa_token"
+RE0_SECURITY_COOKIES = (RE0_SA_TOKEN_COOKIE,)
 RE0_CHUNK_RE = re.compile(r'/_next/static/chunks/[^"\\\s>]+\.js')
 RE0_ACTION_RE = re.compile(
     r'createServerReference\)\("([0-9a-f]{40,})"[^)]{0,200}?"' + RE0_CHECKIN_NAME + r'"'
@@ -244,12 +249,51 @@ def _merge_cookie_header(base_cookie: str, client: httpx.Client) -> str:
 
 
 def _re0_base_headers(ua: str, cookie: str) -> Dict[str, str]:
-    """re0.me 通用请求头。"""
-    return {
+    """re0.me 通用请求头（cookie 为空时不写该头，交给客户端 Cookie 罐自动携带）。"""
+    headers = {
         "user-agent": ua or RE0_DEFAULT_UA,
-        "cookie": cookie,
         "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
+    if cookie:
+        headers["cookie"] = cookie
+    return headers
+
+
+def _re0_seed_cookie_jar(client: httpx.Client, cookie: str, drop_security: bool = True) -> None:
+    """把用户填写的 Cookie 写进客户端 Cookie 罐，供后续请求自动携带。
+
+    drop_security=True 时会丢掉用户 Cookie 里旧的 hdh_sa_token：该令牌必须由本次
+    GET 首页重新签发，沿用旧值只会一直拿到 409 action_token_invalid。
+    """
+    for part in (cookie or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not name or name.lower() in ("path", "domain", "expires", "max-age"):
+            continue
+        if drop_security and name in RE0_SECURITY_COOKIES:
+            continue
+        try:
+            client.cookies.set(name, value, domain="re0.me", path="/")
+        except Exception:  # noqa: BLE001 - 单个 Cookie 非法不影响整体
+            continue
+
+
+def _re0_cookie_names(client: httpx.Client) -> List[str]:
+    """返回客户端 Cookie 罐里的 Cookie 名（只用于日志，不含值）。"""
+    names: List[str] = []
+    try:
+        for cookie in client.cookies.jar:
+            name = str(cookie.name or "").strip()
+            if name and name not in names:
+                names.append(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return names
+
+
+def _re0_sa_token_ready(client: httpx.Client) -> bool:
+    """GET 首页后是否已拿到服务端新签发的 hdh_sa_token。"""
+    return RE0_SA_TOKEN_COOKIE in _re0_cookie_names(client)
 
 
 def _result(status: str, message: str, **extra: Any) -> Dict[str, Any]:
@@ -264,11 +308,20 @@ def re0_discover_action(
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     """从 re0.me 首页与 layout chunk 中探测 checkIn 的 Server Action ID。
 
+    首页 GET 同时承担「刷新 hdh_sa_token」的作用：服务端在文档导航请求里下发新的安全验证
+    Cookie，签到 POST 必须带这一份，否则返回 409 action_token_invalid。
+
     返回 (action_id, 错误结果)。action_id 为 None 且错误结果为 None 表示未探测到（可回退默认 ID）；
     返回错误结果时表示首页就被 Cloudflare / 网络拦截，签到无需继续。
     """
     headers = _re0_base_headers(ua, cookie)
     headers["accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    # 必须是文档导航请求，站点才会把它当作真实页面访问并签发安全验证 Cookie
+    headers["upgrade-insecure-requests"] = "1"
+    headers["sec-fetch-dest"] = "document"
+    headers["sec-fetch-mode"] = "navigate"
+    headers["sec-fetch-site"] = "same-origin"
+    headers["sec-fetch-user"] = "?1"
     # 禁用缓存：避免 CDN 返回旧部署的 HTML / chunk，导致拿到的 Server Action ID 过期（签到返回 409）
     headers["cache-control"] = "no-cache"
     headers["pragma"] = "no-cache"
@@ -300,6 +353,10 @@ def re0_discover_action(
                 f"{RE0_BASE}{quote(url, safe='/()@:._-~')}{sep}_={time.time_ns()}",
                 headers={
                     **_re0_base_headers(ua, cookie),
+                    "accept": "*/*",
+                    "sec-fetch-dest": "script",
+                    "sec-fetch-mode": "no-cors",
+                    "sec-fetch-site": "same-origin",
                     "cache-control": "no-cache",
                     "pragma": "no-cache",
                 },
@@ -414,6 +471,13 @@ def _re0_parse_response(status_code: int, text: str) -> Dict[str, Any]:
         )
     if status_code == 409:
         return _re0_parse_conflict(text)
+    if status_code == 428:
+        detail = _re0_snippet(text, 120)
+        return _result(
+            STATUS_ERROR,
+            f"re0.me 安全验证 token 缺失或过期（HTTP 428）：{detail or '站点未认可本次安全验证'}",
+            kind="stale_action",
+        )
     detail = _re0_snippet(text, 120)
     suffix = f"：{detail}" if detail else ""
     if status_code == 404:
@@ -726,7 +790,7 @@ class DailyCheckIn(_PluginBase):
     plugin_name = "每日签到"
     plugin_desc = "每天定时为 re0.me（普通签到 / 赌狗签到，每天只能签一种）与 115 网盘（枫叶签到）签到，失败可按配置自动重试（次数与间隔可调）；结果走 MoviePilot 原生通知，Cookie 失效会提醒，替换 Cookie 保存即恢复，支持详情页扫码更新 115 Cookie。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/signin.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_label = "签到,115,re0,通知"
     plugin_author = "uaena112"
     author_url = "https://github.com/uaena112"
@@ -1074,8 +1138,11 @@ class DailyCheckIn(_PluginBase):
         for attempt in range(1, attempts + 1):
             client = _make_client(proxy=cfg.get("re0_proxy") or "", timeout=30.0)
             try:
+                # Cookie 罐作为唯一来源：写入用户 Cookie（丢弃旧的 hdh_sa_token），
+                # 首页 GET 新签发的安全验证 token 会被自动带进随后的签到 POST
+                _re0_seed_cookie_jar(client, cookie)
                 # 每轮都重新探测 action（禁用缓存 + 时间戳）：站点更新部署后旧 ID 会被 409 拒绝，重试时自动拿新的
-                action_id, error = re0_discover_action(client, cookie, ua)
+                action_id, error = re0_discover_action(client, "", ua)
                 if error is not None:
                     result = error
                 else:
@@ -1088,19 +1155,46 @@ class DailyCheckIn(_PluginBase):
                                 "WARN",
                                 "未能从 re0.me 页面探测到 action ID，回退内置默认值（若站点已更新会返回 409 action_token_invalid）",
                             )
-                    # 首页 / chunk 可能通过 Set-Cookie 下发新的安全验证 cookie，POST 时一并带上
-                    result = re0_checkin(client, _merge_cookie_header(cookie, client), ua, use_action, gambler=gambler)
+                    names = _re0_cookie_names(client)
+                    if _re0_sa_token_ready(client):
+                        if attempt == 1:
+                            self._log("INFO", f"re0.me 安全验证 token 已获取（Cookie：{', '.join(names)}）")
+                    else:
+                        self._log(
+                            "WARN",
+                            "re0.me 首页未下发安全验证 Cookie（hdh_sa_token），签到很可能被拒："
+                            "请确认代理出口 IP 与抓 Cookie 时一致、User-Agent 与浏览器相同",
+                        )
+                    result = re0_checkin(
+                        client, _merge_cookie_header("", client), ua, use_action, gambler=gambler
+                    )
             finally:
                 client.close()
             if result.get("status") != STATUS_ERROR:
                 return one(result)
             if attempt < attempts:
-                self._log(
-                    "WARN",
-                    f"{label}第 {attempt} 次失败：{result.get('message') or '未知错误'}；"
-                    f"{delay} 秒后自动重试（{attempt + 1}/{attempts}）",
-                )
-                time.sleep(delay)
+                if result.get("kind") == "stale_action":
+                    # 安全验证类失败重试无意义地干等，直接重新拿 token 再来一次
+                    self._log(
+                        "WARN",
+                        f"{label}第 {attempt} 次失败：{result.get('message') or '未知错误'}；"
+                        f"立即重新获取安全验证后重试（{attempt + 1}/{attempts}）",
+                    )
+                else:
+                    self._log(
+                        "WARN",
+                        f"{label}第 {attempt} 次失败：{result.get('message') or '未知错误'}；"
+                        f"{delay} 秒后自动重试（{attempt + 1}/{attempts}）",
+                    )
+                    time.sleep(delay)
+        if result.get("kind") == "stale_action":
+            result = _result(
+                STATUS_ERROR,
+                f"{result.get('message') or '安全验证未通过'}；已重新获取安全验证 token 仍被拒，"
+                "请确认代理出口 IP 与抓 Cookie 时一致（cf_clearance 绑定出口 IP + User-Agent），"
+                "或在浏览器重新登录 re0.me 后整份复制 Cookie 替换",
+                kind="stale_action",
+            )
         return one(result)
 
     def _run_p115(self) -> dict:
