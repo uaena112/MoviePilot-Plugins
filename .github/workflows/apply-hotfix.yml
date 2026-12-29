@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Apply patch and bump metadata
+      - name: Apply patch, bump metadata, publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -29,4 +29,26 @@ jobs:
           git add -A
           git commit -m 'DailyCheckIn v1.0.4: fix re0.me 409 action_token_invalid (hdh_sa_token)'
           git push origin main
+          python3 - <<'PY'
+          import json, zipfile, subprocess
+          from pathlib import Path
+          node = json.load(open('package.v3.json', encoding='utf-8'))['DailyCheckIn']
+          ver = node['version']; name = node['name']; desc = node['description']
+          root = Path('plugins.v3/dailycheckin')
+          asset = Path('/tmp/dailycheckin_v%s.zip' % ver)
+          files = sorted(p for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
+          with zipfile.ZipFile(asset, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for p in files:
+                  zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+          tag = 'DailyCheckIn_v' + ver
+          view = subprocess.run(['gh', 'release', 'view', tag], capture_output=True)
+          if view.returncode == 0:
+              subprocess.run(['gh', 'release', 'upload', tag, str(asset), '--clobber'], check=True)
+          else:
+              subprocess.run(['gh', 'release', 'create', tag, str(asset),
+                              '--title', name + ' v' + ver,
+                              '--notes', 'MoviePilot V3 插件「' + name + '」v' + ver + '：' + desc,
+                              '--latest'], check=True)
+          print('release ok', tag)
+          PY
           gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/hotfix/dc104" || true
