@@ -30,5 +30,20 @@
       "v1.0.4": "修复 re0.me 持续 409 action_token_invalid：签到必须携带 GET 首页新签发的安全验证 Cookie hdh_sa_token，插件改为文档导航请求首页获取令牌、丢弃旧令牌并由 Cookie 罐自动携带；日志打印 Cookie 名与令牌获取状态；新增 428 识别，安全验证失败立即重试并给出出口 IP/UA 提示。包含迭代功能：re0.me 签到三选一（关闭/普通/赌狗），新增失败自动重试次数（0~5 次）与重试间隔（1~600 秒，默认 10 秒）设置，409 响应归类为可重试。",
       "v1.0.0": "首次发布：re0.me 普通签到 + 赌狗签到（独立开关）、115 枫叶签到；原生通知；Cookie 失效告警与替换即恢复；115 扫码登录；详情页结果、扫码卡片与日志。"
     }
+  },
+  "PanSouFBZ": {
+    "name": "盘搜订阅入库",
+    "description": "读取 MoviePilot 原生订阅，定时调用盘搜（PanSou）搜索 115 网盘资源，推送到 FBZ 做 115 免转存分享入库；并定时巡检 FBZ 挂载，分享失效时自动重搜换链接，结果走原生通知。",
+    "labels": "115,盘搜,FBZ,订阅,分享入库",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clouddisk.png",
+    "author": "uaena112",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "release": true,
+    "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/plugins.v3/pansoufbz/README.md",
+    "history": {
+      "v1.0.0": "首次发布：按 MP 订阅调盘搜搜 115 分享并推 FBZ 免转存入库；标题/年份/季/合集/分辨率打分筛选；定时巡检 FBZ 挂载，失效自动重搜换链接；分辨率与包含/排除词复用订阅规则；详情页明细与日志。"
+    }
   }
 }

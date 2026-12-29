@@ -1,0 +1,267 @@
+"""盘搜订阅入库插件单测：用桩模块替代 MoviePilot 宿主，覆盖匹配、链接规范化与入库/换链闭环。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+
+
+def _install_host_stubs() -> None:
+    """在没有 MoviePilot 宿主的环境里注入最小桩模块。"""
+    if "app.sdk.plugin" in sys.modules:
+        return
+    app = types.ModuleType("app")
+    schemas = types.ModuleType("app.schemas")
+    sdk = types.ModuleType("app.sdk")
+
+    class Response:  # noqa: D401 - 桩
+        def __init__(self, success=False, message="", data=None):
+            self.success = success
+            self.message = message
+            self.data = data or {}
+
+    schemas.Response = Response
+
+    logging_mod = types.ModuleType("app.sdk.logging")
+
+    class _Logger:
+        def info(self, *args, **kwargs):
+            pass
+
+        warning = error = debug = exception = info
+
+    logging_mod.logger = _Logger()
+
+    plugin_mod = types.ModuleType("app.sdk.plugin")
+
+    class _PluginBase:
+        def __init__(self):
+            self._data_dir = None
+
+        def get_data_path(self) -> Path:
+            if self._data_dir is None:
+                self._data_dir = Path(tempfile.mkdtemp())
+            return self._data_dir
+
+        def update_config(self, config):
+            self._config = config
+
+        def post_message(self, **kwargs):
+            pass
+
+    plugin_mod._PluginBase = _PluginBase
+
+    scheduler_mod = types.ModuleType("app.sdk.scheduler")
+    scheduler_mod.add_plugin_once_job = lambda *a, **k: True
+    scheduler_mod.remove_plugin_once_job = lambda *a, **k: True
+
+    queries_mod = types.ModuleType("app.sdk.queries")
+    queries_mod._SUBS = []
+
+    class _Page:
+        def __init__(self, items, has_next):
+            self.items = items
+            self.has_next = has_next
+
+    def list_subscriptions(page=None):
+        page = page or {}
+        size = int(page.get("count") or 200)
+        index = int(page.get("page") or 1)
+        chunk = queries_mod._SUBS[(index - 1) * size: index * size]
+        return _Page(chunk, index * size < len(queries_mod._SUBS))
+
+    queries_mod.list_subscriptions = list_subscriptions
+
+    apscheduler = types.ModuleType("apscheduler")
+    triggers = types.ModuleType("apscheduler.triggers")
+    cron = types.ModuleType("apscheduler.triggers.cron")
+
+    class CronTrigger:
+        def __init__(self, expression):
+            self.expression = expression
+
+        @classmethod
+        def from_crontab(cls, expression):
+            return cls(expression)
+
+    cron.CronTrigger = CronTrigger
+
+    sys.modules.update({
+        "app": app,
+        "app.schemas": schemas,
+        "app.sdk": sdk,
+        "app.sdk.logging": logging_mod,
+        "app.sdk.plugin": plugin_mod,
+        "app.sdk.scheduler": scheduler_mod,
+        "app.sdk.queries": queries_mod,
+        "apscheduler": apscheduler,
+        "apscheduler.triggers": triggers,
+        "apscheduler.triggers.cron": cron,
+    })
+    app.schemas = schemas
+    app.sdk = sdk
+
+
+_install_host_stubs()
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+import pansoufbz as plugin_module  # noqa: E402
+
+import app.sdk.queries as queries_stub  # noqa: E402
+
+
+class _Sub:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
+
+
+CONFIG = {
+    "enabled": True,
+    "notify": False,
+    "cron_search": "",
+    "cron_check": "",
+    "pansou_url": "http://pansou.local:8888",
+    "fbz_url": "http://fbz.local:8888",
+    "fbz_token": "token",
+    "max_candidates": 3,
+    "max_items": 5,
+    "match_strict": True,
+    "include_season": True,
+    "use_sub_rule": True,
+    "min_score": 4,
+    "replace_expired": True,
+}
+
+
+def _fake_api(calls, search_results, mounts_rounds):
+    """构造按 URL 分发的假接口。"""
+    def _request(method, url, timeout=20, headers=None, payload=None):
+        calls.append((method, url, payload))
+        if url.endswith("/api/health"):
+            return {"status": "ok", "plugins": ["pansearch"]}
+        if url.endswith("/api/search"):
+            results = search_results.pop(0) if search_results else []
+            return {"code": 0, "message": "success",
+                    "data": {"total": len(results), "merged_by_type": {"115": results}}}
+        if url.endswith("/mounts"):
+            return {"items": mounts_rounds.pop(0) if mounts_rounds else []}
+        if url.endswith("/preview-batch"):
+            link = payload["links"][0]
+            return {"items": [{"ok": True, "normalizedUrl": link,
+                               "shareCode": plugin_module._share_code_from_url(link),
+                               "shareState": 1, "shareTitle": "示例剧", "alreadyMounted": False}]}
+        if url.endswith("/import-batch"):
+            code = plugin_module._share_code_from_url(payload["links"][0])
+            return {"created": 1, "duplicates": [], "failed": [],
+                    "items": [{"mountId": f"m-{code}", "shareCode": code, "status": "created"}],
+                    "libraryName": "115 分享"}
+        raise AssertionError(url)
+
+    return _request
+
+
+class TestHelpers(unittest.TestCase):
+    def test_share_code(self):
+        self.assertEqual(
+            plugin_module._share_code_from_url("https://115cdn.com/s/swl7kv63zm6?password=RB4K"),
+            "swl7kv63zm6",
+        )
+        self.assertEqual(plugin_module._share_code_from_url("https://115.com/s/abcd1234"), "abcd1234")
+
+    def test_normalize_link(self):
+        self.assertTrue(plugin_module._normalize_link("115.com/s/x1", "pwd").endswith("/s/x1?password=pwd"))
+        self.assertTrue(plugin_module._normalize_link("https://115cdn.com/s/x1?password=a", "b").endswith("?password=a"))
+
+    def test_keyword(self):
+        self.assertEqual(
+            plugin_module._build_keyword({"name": "示例剧", "year": "2024", "type": "电视剧", "season": 2}, True),
+            "示例剧 2024 S02",
+        )
+        self.assertEqual(
+            plugin_module._build_keyword({"name": "示例电影", "year": "2024", "type": "电影"}, True),
+            "示例电影 2024",
+        )
+
+    def test_extract_115(self):
+        wrapped = {"code": 0, "data": {"merged_by_type": {"115": [
+            {"url": "https://115.com/s/aaa111", "password": "1111", "note": "n"}]}}}
+        items = plugin_module._extract_115(wrapped)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["shareCode"], "aaa111")
+        plain = {"results": [{"title": "示例剧", "links": [
+            {"type": "115", "url": "https://115.com/s/bbb222", "password": "2"}]}]}
+        self.assertEqual(plugin_module._extract_115(plain)[0]["shareCode"], "bbb222")
+
+    def test_score_filters(self):
+        sub = {"name": "示例剧", "year": "2024", "type": "电视剧", "season": 2,
+               "include": "", "exclude": "", "resolution": ""}
+        candidates = [
+            {"note": "示例剧 2024 S02 完结 2160p 合集", "shareCode": "c3",
+             "datetime": "2026-12-20T00:00:00Z"},
+            {"note": "别的剧 2024 S02", "shareCode": "c1", "datetime": ""},
+            {"note": "示例剧 2023 S01", "shareCode": "c2", "datetime": ""},
+        ]
+        ranked = plugin_module._rank_candidates(candidates, sub, True, True)
+        self.assertEqual([row["shareCode"] for row in ranked], ["c3"])
+
+    def test_expired(self):
+        self.assertTrue(plugin_module._is_expired({"status": "expired"}, time.time()))
+        self.assertTrue(plugin_module._is_expired(
+            {"status": "idle", "expiredAt": int(time.time()) - 60}, time.time()))
+        self.assertFalse(plugin_module._is_expired(
+            {"status": "idle", "expiredAt": -1, "lastError": ""}, time.time()))
+
+
+class TestFlow(unittest.TestCase):
+    def setUp(self):
+        queries_stub._SUBS = [_Sub(id=1, name="示例剧", year="2024", type="电视剧",
+                                   media_source="tmdb", media_id="42", season=2, state="R",
+                                   include="", exclude="", resolution="")]
+        self.calls = []
+
+    def test_sync_then_replace(self):
+        first = [{"url": "https://115cdn.com/s/aaa111", "password": "1111",
+                  "note": "示例剧 2024 S02 2160p 合集", "datetime": "2026-12-20T00:00:00Z"}]
+        second = [{"url": "https://115cdn.com/s/bbb222", "password": "2222",
+                   "note": "示例剧 2024 S02 1080p 合集", "datetime": "2026-12-25T00:00:00Z"}]
+        broken = [{"mountId": "m-1", "shareCode": "aaa111", "status": "expired",
+                   "lastError": "分享已失效", "expiredAt": -1},
+                  {"mountId": "m-2", "shareCode": "bbb222", "status": "idle", "expiredAt": -1}]
+        plugin_module._request_json = _fake_api(self.calls, [first, second], [broken])
+
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG))
+        plugin.run_sync()
+
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        item = state["items"]["tmdb:42:2"]
+        self.assertEqual(item["shareCode"], "aaa111")
+        self.assertEqual(item["status"], "mounted")
+
+        plugin.run_check()
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        item = state["items"]["tmdb:42:2"]
+        self.assertEqual(item["shareCode"], "bbb222")
+        self.assertEqual(item["status"], "mounted")
+
+        result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(result["stats"]["replaced"], 1)
+
+    def test_form_and_page(self):
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG))
+        form, defaults = plugin.get_form()
+        json.dumps(form)
+        self.assertTrue(form)
+        self.assertIn("enabled", defaults)
+        json.dumps(plugin.get_page())
+
+
+if __name__ == "__main__":
+    unittest.main()
