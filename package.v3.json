@@ -35,7 +35,7 @@
     "name": "盘搜订阅入库",
     "description": "读取 MoviePilot 原生订阅，定时调用盘搜（PanSou）搜索 115 网盘资源，推送到 FBZ 做 115 免转存分享入库；并定时巡检 FBZ 挂载，分享失效时自动重搜换链接，结果走原生通知。",
     "labels": "115,盘搜,FBZ,订阅,分享入库",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/clouddisk.png",
     "author": "uaena112",
     "level": 1,
@@ -43,6 +43,7 @@
     "release": true,
     "plugin_readme": "https://raw.githubusercontent.com/uaena112/MoviePilot-Plugins/main/plugins.v3/pansoufbz/README.md",
     "history": {
+      "v1.0.4": "巡检改为以 FBZ 挂载全量为准：不再只查插件自己入库的记录，mounts 里没纳管的挂载会按 displayPath 里的 tmdbid 反查订阅自动接管；修复 status 仍为 idle 但 lastError 标注分享失效/取消时被漏判的问题；详情页增加纳管/未纳管计数。",
       "v1.0.3": "用 MP 原生 TMDB 做年份与别名硬校验：资源年份与上映年不符直接淘汰（修复 2026 版订阅入库 2012 版分享），支持命中全部译名，资源未标年份时严格模式不再放行；同分候选改为新帖优先。",
       "v1.0.2": "搜索关键词不再拼年份（会搜不到资源），剧集先用「名称 S02」再退回「名称」二次搜索；开工前先确认盘搜可用，端点不可用时整轮只报一条错，不再按订阅刷屏。",
       "v1.0.1": "修复公开盘搜实例被运营商/网关拦截时报 403：盘搜地址支持填多个并自动降级，新增盘搜代理，能识别 HTML 拦截页并给出明确提示。",

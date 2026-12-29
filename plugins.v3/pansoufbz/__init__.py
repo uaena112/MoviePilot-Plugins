@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.3"
+PLUGIN_VERSION = "1.0.4"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -45,6 +45,7 @@ MAX_SUBSCRIPTION_PAGES = 50
 # 115 分享链接的分享码形如 https://115cdn.com/s/swl7kv63zm6?password=RB4K
 SHARE_CODE_RE = re.compile(r"/(?:s|share)/([A-Za-z0-9_-]{4,})")
 YEAR_RE = re.compile(r"(19|20)\d{2}")
+MOUNT_TMDB_RE = re.compile(r"\[tmdbid=(\d+)\]", re.I)
 RESOLUTION_RE = re.compile(r"(2160p|1080p|720p|480p|4k|8k)", re.I)
 EXPIRED_STATUS = {"expired", "invalid", "failed", "error", "missing", "dead"}
 
@@ -260,9 +261,9 @@ def _normalize_link(url: str, password: str = "") -> str:
 
 
 def _is_expired(item: dict, now_ts: float) -> bool:
-    """判断 FBZ 挂载项是否已失效：状态异常、有过期时间且已过期，或非空闲状态下带错误信息。"""
+    """判断 FBZ 挂载项是否已失效：状态异常、已过期，或带 lastError（分享失效/取消都写在这里）。"""
     status = str(item.get("status") or "").lower()
-    if status in EXPIRED_STATUS:
+    if status in EXPIRED_STATUS or "expire" in status or "invalid" in status:
         return True
     expired_at = item.get("expiredAt")
     if isinstance(expired_at, (int, float)) and expired_at > 0:
@@ -271,9 +272,40 @@ def _is_expired(item: dict, now_ts: float) -> bool:
             stamp /= 1000.0
         if stamp < now_ts:
             return True
-    if item.get("lastError") and status not in ("idle", "", "none", "ok", "ready"):
+    if item.get("lastError"):
         return True
     return False
+
+
+def _parse_display_path(text: str) -> Tuple[str, str, str]:
+    """从 FBZ 挂载的 displayPath 解析出 (tmdbid, 年份, 标题)。
+
+    形如：115分享://swl7ckn36jl (不为人知的故事 (2026) [tmdbid=292044])
+    """
+    raw = str(text or "")
+    tmdbid = ""
+    matched = MOUNT_TMDB_RE.search(raw)
+    if matched:
+        tmdbid = matched.group(1)
+    title = MOUNT_TMDB_RE.sub("", raw)
+    title = re.sub(r"^115分享://[A-Za-z0-9_-]+", "", title).strip()
+    if title.startswith("(") and title.endswith(")"):
+        title = title[1:-1].strip()
+    year = ""
+    year_hit = re.search(r"\((\d{4})\)", title)
+    if year_hit:
+        year = year_hit.group(1)
+        title = re.sub(r"\(\d{4}\)", "", title).strip()
+    return tmdbid, year, title
+
+
+def _mount_title(entry: dict) -> Tuple[str, str]:
+    """挂载项的展示名与失效原因，用于日志和明细。"""
+    _, _, title = _parse_display_path(entry.get("displayPath") or "")
+    if not title:
+        title = str(entry.get("shareCode") or "")
+    detail = str(entry.get("lastError") or entry.get("status") or "")
+    return title, detail
 
 
 def _build_cron_trigger(expression: str) -> Any:
@@ -1053,8 +1085,8 @@ class PanSouFBZ(_PluginBase):
         if not lock.acquire(blocking=False):
             return
         started = time.time()
-        stats: Dict[str, Any] = {"mounts": 0, "checked": 0, "expired": 0, "replaced": 0,
-                                 "failed": 0, "unknown": 0}
+        stats: Dict[str, Any] = {"mounts": 0, "checked": 0, "managed": 0, "unmanaged": 0,
+                                 "expired": 0, "replaced": 0, "failed": 0, "unknown": 0}
         rows: List[dict] = []
         errors: List[str] = []
         self._progress = "正在读取 FBZ 挂载"
@@ -1065,31 +1097,53 @@ class PanSouFBZ(_PluginBase):
             mounts = fbz.mounts()
             items = mounts.get("items") or []
             stats["mounts"] = len(items)
-            by_code = {str(entry.get("shareCode") or ""): entry for entry in items if entry.get("shareCode")}
             state = self._load_state()
+            managed = {
+                str(saved.get("shareCode") or ""): saved
+                for saved in state["items"].values() if saved.get("shareCode")
+            }
             now_ts = time.time()
             pansou = PanSouClient(self._config)
             try:
                 pansou.ensure_ready()
             except Exception as err:  # noqa: BLE001 - 端点不可用时整轮中止，只报一条
                 raise RuntimeError(f"盘搜不可用：{err}") from err
-            for key, saved in list(state["items"].items()):
+            subs: List[dict] = []
+            subs_loaded = False
+            for entry in items:
                 if stop.is_set():
                     errors.append("任务被中断")
                     break
-                code = str(saved.get("shareCode") or "")
+                code = str(entry.get("shareCode") or "")
                 if not code:
                     continue
                 stats["checked"] += 1
-                entry = by_code.get(code)
-                if entry is None:
-                    expired = True
-                    reason = "挂载已不存在"
+                saved = managed.get(code)
+                if saved is not None:
+                    key = str(saved.get("key") or _sub_key(saved))
+                    stats["managed"] += 1
                 else:
-                    expired = _is_expired(entry, now_ts)
-                    reason = str(entry.get("lastError") or entry.get("status") or "")
-                    saved["mountId"] = entry.get("mountId") or saved.get("mountId")
-                    saved["libraryId"] = entry.get("libraryId") or saved.get("libraryId")
+                    if not subs_loaded:
+                        subs = self._load_subscriptions()
+                        subs_loaded = True
+                    key, saved = self._adopt_mount(entry, subs)
+                    if saved is None:
+                        stats["unmanaged"] += 1
+                        if _is_expired(entry, now_ts):
+                            stats["expired"] += 1
+                            title, detail = _mount_title(entry)
+                            rows.append({"title": title, "keyword": "", "action": "已失效·未纳管",
+                                         "message": detail, "shareCode": code,
+                                         "mountId": entry.get("mountId") or ""})
+                            self._log("WARN", f"挂载 {code} 已失效但未纳入管理：{title}")
+                        continue
+                    state["items"][key] = saved
+                    stats["managed"] += 1
+                    self._log("INFO", f"《{saved.get('title')}》挂载 {code} 不在记录里，已按 TMDB 反查订阅接管")
+                expired = _is_expired(entry, now_ts)
+                reason = str(entry.get("lastError") or entry.get("status") or "")
+                saved["mountId"] = entry.get("mountId") or saved.get("mountId")
+                saved["libraryId"] = entry.get("libraryId") or saved.get("libraryId")
                 saved["checked_at"] = _now_text()
                 if not expired:
                     saved["status"] = "mounted"
@@ -1149,6 +1203,19 @@ class PanSouFBZ(_PluginBase):
                     stats["failed"] += 1
                     rows.append({"title": saved.get("title") or "", "keyword": keyword,
                                  "action": "换链接失败", "message": result["message"], "shareCode": ""})
+            seen = {str(entry.get("shareCode") or "") for entry in items}
+            for saved in state["items"].values():
+                code = str(saved.get("shareCode") or "")
+                if not code or code in seen or saved.get("status") == "expired":
+                    continue
+                saved["status"] = "expired"
+                saved["last_error"] = "挂载已不存在"
+                saved["checked_at"] = _now_text()
+                stats["expired"] += 1
+                rows.append({"title": saved.get("title") or "", "keyword": saved.get("keyword") or "",
+                             "action": "已失效·挂载已不存在", "message": "FBZ 里找不到这个挂载",
+                             "shareCode": code})
+                self._log("WARN", f"《{saved.get('title')}》分享 {code} 已不在 FBZ 挂载列表")
             self._save_state(state)
         except Exception as err:  # noqa: BLE001
             errors.append(str(err))
@@ -1162,8 +1229,8 @@ class PanSouFBZ(_PluginBase):
             lock.release()
 
         summary = (
-            f"巡检 {stats['checked']} 项，失效 {stats['expired']} 项，"
-            f"已换新链接 {stats['replaced']} 项，失败 {stats['failed']} 项"
+            f"巡检 {stats['checked']} 项（插件纳管 {stats['managed']} 项，未纳管 {stats['unmanaged']} 项），"
+            f"失效 {stats['expired']} 项，已换新链接 {stats['replaced']} 项，失败 {stats['failed']} 项"
         )
         self._log("INFO" if not errors else "WARN", f"失效巡检完成（{stats['duration_seconds']} 秒）：{summary}")
         if stats["expired"]:
@@ -1337,6 +1404,37 @@ class PanSouFBZ(_PluginBase):
             "season": saved.get("season"),
             "state": "R",
         }
+
+    def _adopt_mount(self, entry: dict, subs: List[dict]) -> Tuple[Optional[str], Optional[dict]]:
+        """按 displayPath 里的 tmdbid 反查订阅，把不是插件挂的挂载接管进记录。"""
+        tmdbid, _, title = _parse_display_path(entry.get("displayPath") or "")
+        if not tmdbid:
+            return None, None
+        target = next(
+            (sub for sub in subs if str(sub.get("media_id") or "") == tmdbid), None
+        )
+        if target is None:
+            return None, None
+        key = _sub_key(target)
+        saved = {
+            "key": key,
+            "sub_id": target.get("id"),
+            "title": target.get("name") or title,
+            "year": target.get("year"),
+            "type": target.get("type"),
+            "season": target.get("season"),
+            "keyword": _build_keyword(target, bool(self._config.get("include_season"))),
+            "shareCode": entry.get("shareCode"),
+            "url": "",
+            "note": entry.get("displayPath"),
+            "mountId": entry.get("mountId"),
+            "libraryName": entry.get("libraryName"),
+            "status": "mounted",
+            "added_at": _now_text(),
+            "checked_at": _now_text(),
+            "reason": "由 FBZ 挂载反查订阅接管（原挂载不是本插件创建）",
+        }
+        return key, saved
 
     # -- 数据与日志 ----------------------------------------------------
 

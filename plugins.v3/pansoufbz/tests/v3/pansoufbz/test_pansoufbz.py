@@ -230,6 +230,22 @@ class TestHelpers(unittest.TestCase):
         self.assertIsNotNone(plugin_module._score_candidate(
             {"note": "悲惨世界 1080p"}, sub, False, True, meta)[0])
 
+    def test_parse_display_path(self):
+        tmdbid, year, title = plugin_module._parse_display_path(
+            "115分享://swl7ckn36jl (不为人知的故事 (2026) [tmdbid=292044])")
+        self.assertEqual(tmdbid, "292044")
+        self.assertEqual(year, "2026")
+        self.assertEqual(title, "不为人知的故事")
+
+    def test_is_expired_with_last_error_under_idle(self):
+        now = time.time()
+        self.assertTrue(plugin_module._is_expired(
+            {"status": "idle", "lastError": "分享已取消", "expiredAt": None}, now))
+        self.assertTrue(plugin_module._is_expired(
+            {"status": "share_expired", "lastError": None, "expiredAt": None}, now))
+        self.assertFalse(plugin_module._is_expired(
+            {"status": "idle", "lastError": None, "expiredAt": None}, now))
+
     def test_newer_first_on_tie(self):
         sub = {"name": "示例剧", "year": "2024", "type": "电视剧",
                "include": "", "exclude": "", "resolution": ""}
@@ -326,6 +342,27 @@ class TestFlow(unittest.TestCase):
         self.assertEqual(item["status"], "mounted")
 
         result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(result["stats"]["replaced"], 1)
+
+    def test_check_adopts_foreign_mount(self):
+        first = [{"url": "https://115cdn.com/s/ccc333", "password": "3333",
+                  "note": "示例剧 2024 S02 2160p 合集", "datetime": "2026-12-20T00:00:00Z"}]
+        mounts = [{"mountId": "m-9", "shareCode": "swl7ckn36jl", "status": "idle",
+                   "lastError": "分享已取消", "expiredAt": None,
+                   "displayPath": "115分享://swl7ckn36jl (示例剧 (2024) [tmdbid=42])"},
+                  {"mountId": "m-10", "shareCode": "other999", "status": "idle",
+                   "lastError": None, "expiredAt": None,
+                   "displayPath": "115分享://other999 (别人的片 (2020) [tmdbid=999])"}]
+        plugin_module._request_json = _fake_api(self.calls, [first], [mounts])
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG))
+        plugin.run_check()
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(state["items"]["tmdb:42:2"]["shareCode"], "ccc333")
+        result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(result["stats"]["checked"], 2)
+        self.assertEqual(result["stats"]["managed"], 1)
+        self.assertEqual(result["stats"]["unmanaged"], 1)
         self.assertEqual(result["stats"]["replaced"], 1)
 
     def test_abort_when_endpoint_blocked(self):

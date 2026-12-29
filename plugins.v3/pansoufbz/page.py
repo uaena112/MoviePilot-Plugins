@@ -318,6 +318,8 @@ def build_page(
         chips = [
             _stat_chip("挂载", stats.get("mounts", 0)),
             _stat_chip("巡检", stats.get("checked", 0), "info"),
+            _stat_chip("纳管", stats.get("managed", 0), "info"),
+            _stat_chip("未纳管", stats.get("unmanaged", 0), "grey"),
             _stat_chip("失效", stats.get("expired", 0), "warning"),
             _stat_chip("已换链接", stats.get("replaced", 0), "success"),
             _stat_chip("失败", stats.get("failed", 0), "error"),
