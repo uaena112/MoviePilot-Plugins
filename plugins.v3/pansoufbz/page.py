@@ -92,9 +92,11 @@ def build_form() -> List[dict]:
 
             _section("盘搜（PanSou）"),
             _row(
-                _text("pansou_url", "盘搜地址", "留空使用内置社区实例，建议自建后填 http://192.168.x.x:8888", md=6,
-                      placeholder="https://so.252035.xyz"),
-                _text("pansou_token", "盘搜访问令牌", "自建实例未开鉴权时留空", md=6, **{"type": "password"}),
+                _text("pansou_url", "盘搜地址", "可填多个，逗号分隔，按顺序自动降级；留空用内置社区实例（部分运营商会被拦，建议自建）", md=8),
+                _text("pansou_token", "盘搜访问令牌", "自建实例未开鉴权时留空", md=4, **{"type": "password"}),
+            ),
+            _row(
+                _text("pansou_proxy", "盘搜代理", "可选，形如 http://192.168.1.2:7890；公开实例被运营商拦截时用它绕过去", md=6),
             ),
             _row(
                 _col([{

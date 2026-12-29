@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.0.1"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -57,6 +57,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cron_check": "*/10 * * * *",
     # 盘搜
     "pansou_url": "",
+    "pansou_proxy": "",
     "pansou_token": "",
     "pansou_channels": [],
     "pansou_plugins": [],
@@ -87,6 +88,21 @@ IMPORT_POLICIES = ["keep_best", "skip_duplicate", "overwrite"]
 # ----------------------------------------------------------------------
 # 小工具
 # ----------------------------------------------------------------------
+
+
+def _split_endpoints(value: str) -> List[str]:
+    """把配置里的多个盘搜地址拆开：支持逗号、分号、空白与换行分隔。"""
+    parts = re.split(r"[,;，；\s]+", str(value or "").strip())
+    out: List[str] = []
+    for part in parts:
+        part = part.strip().rstrip("/")
+        if not part:
+            continue
+        if not re.match(r"^https?://", part, re.I):
+            part = "http://" + part
+        if part not in out:
+            out.append(part)
+    return out
 
 
 def _plain(value: Any) -> str:
@@ -138,7 +154,8 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["max_items"] = max(1, min(200, cfg["max_items"]))
     cfg["pansou_channels"] = _to_str_list(cfg.get("pansou_channels"))
     cfg["pansou_plugins"] = _to_str_list(cfg.get("pansou_plugins"))
-    cfg["pansou_url"] = str(cfg.get("pansou_url") or "").strip().rstrip("/")
+    cfg["pansou_url"] = str(cfg.get("pansou_url") or "").strip()
+    cfg["pansou_proxy"] = str(cfg.get("pansou_proxy") or "").strip()
     cfg["fbz_url"] = str(cfg.get("fbz_url") or "").strip().rstrip("/")
     cfg["pansou_token"] = str(cfg.get("pansou_token") or "").strip()
     cfg["fbz_token"] = str(cfg.get("fbz_token") or "").strip()
@@ -250,23 +267,40 @@ class _HttpError(RuntimeError):
     """外部接口错误。"""
 
 
+def _looks_like_html(resp: Any) -> bool:
+    """响应体像 HTML 页面，说明命中了网关/拦截页而不是接口。"""
+    content_type = str(resp.headers.get("Content-Type") or "").lower()
+    if "html" in content_type:
+        return True
+    head = (resp.text or "").lstrip()[:1]
+    return head == "<"
+
+
 def _request_json(
     method: str,
     url: str,
     timeout: int = 20,
     headers: Optional[dict] = None,
     payload: Optional[dict] = None,
+    proxy: str = "",
 ) -> Any:
-    """发一个 JSON 请求并返回解析结果。"""
+    """发一个 JSON 请求并返回解析结果；被网关拦截时给出可直接照做的提示。"""
     import requests
 
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     try:
         resp = requests.request(
-            method.upper(), url, timeout=timeout, headers=headers or {}, json=payload
+            method.upper(), url, timeout=timeout, headers=headers or {}, json=payload,
+            proxies=proxies,
         )
     except Exception as err:  # noqa: BLE001 - 网络异常统一转成可读错误
         raise _HttpError(f"{url} 请求失败：{err}") from err
-    if resp.status_code >= 400:
+    if resp.status_code >= 400 or _looks_like_html(resp):
+        if _looks_like_html(resp):
+            raise _HttpError(
+                f"{url} 被网关拦截（HTTP {resp.status_code}，返回的是 HTML 提示页）："
+                "公开实例在部分运营商/内网会被拦，请改成自建盘搜地址，或在「盘搜代理」填本地代理"
+            )
         text = (resp.text or "")[:200]
         raise _HttpError(f"{url} 返回 HTTP {resp.status_code}：{text}")
     if not resp.content:
@@ -278,14 +312,25 @@ def _request_json(
 
 
 class PanSouClient:
-    """盘搜（PanSou）搜索客户端，默认用社区实例，也可指向自建地址。"""
+    """盘搜（PanSou）客户端：支持多个地址与可选代理，按顺序自动降级。"""
 
     def __init__(self, config: dict) -> None:
-        self.base = str(config.get("pansou_url") or "").strip().rstrip("/") or DEFAULT_PANSOU_URL
+        raw = str(config.get("pansou_url") or "")
+        self.bases = _split_endpoints(raw)
+        if not self.bases:
+            self.bases = [DEFAULT_PANSOU_URL]
+        self.base = self.bases[0]
+        self.proxy = str(config.get("pansou_proxy") or "").strip()
         self.token = str(config.get("pansou_token") or "").strip()
         self.timeout = int(config.get("pansou_timeout") or 20)
         self.channels = list(config.get("pansou_channels") or [])
         self.plugins = list(config.get("pansou_plugins") or [])
+
+    @property
+    def endpoints(self) -> List[str]:
+        """按当前可用地址优先排序的地址列表。"""
+        ordered = [self.base] + [base for base in self.bases if base != self.base]
+        return ordered
 
     def _headers(self) -> dict:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
@@ -293,10 +338,30 @@ class PanSouClient:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _call(self, method: str, path: str,
+              payload: Optional[dict] = None) -> Any:
+        """依次尝试各地址，成功即记住该地址；全部失败时抛最后一个错误。"""
+        errors: List[str] = []
+        for base in self.endpoints:
+            try:
+                data = _request_json(
+                    method, f"{base}{path}", self.timeout, self._headers(), payload, self.proxy
+                )
+            except _HttpError as err:
+                errors.append(str(err))
+                continue
+            self.base = base
+            return data
+        if not errors:
+            raise _HttpError("没有可用的盘搜地址")
+        if len(errors) == 1:
+            raise _HttpError(errors[0])
+        raise _HttpError("所有盘搜地址都不可用：" + " | ".join(errors[:4]))
+
     def health(self) -> dict:
         """探活，便于配置页确认地址可用；部分实例没有 /api/health，按可用处理。"""
         try:
-            return _request_json("GET", f"{self.base}/api/health", self.timeout, self._headers())
+            return self._call("GET", "/api/health")
         except _HttpError as err:
             if "404" in str(err):
                 return {"status": "unknown"}
@@ -311,10 +376,7 @@ class PanSouClient:
             payload["plugins"] = self.plugins
         # 新版本支持 cloud_types，老版本会忽略该字段
         payload["cloud_types"] = ["115"]
-        data = _request_json(
-            "POST", f"{self.base}/api/search", self.timeout, self._headers(), payload
-        )
-        return _extract_115(data)
+        return _extract_115(self._call("POST", "/api/search", payload))
 
 
 def _unwrap(data: Any) -> Any:
@@ -757,17 +819,19 @@ class PanSouFBZ(_PluginBase):
         """探测盘搜与 FBZ 是否可用。"""
         detail: Dict[str, Any] = {}
         pansou = PanSouClient(self._config)
-        try:
-            health = pansou.health()
-            plugins = health.get("plugins") or []
-            detail["pansou"] = f"可用，插件 {len(plugins)} 个"
-        except Exception as err:  # noqa: BLE001
-            # 部分实例没有 /api/health，探活失败时用一次真实搜索确认
+        reports: List[str] = []
+        for base in pansou.endpoints:
+            single = dict(self._config, pansou_url=base)
+            client = PanSouClient(single)
             try:
-                hits = pansou.search_115("测试")
-                detail["pansou"] = f"可用（无健康检查接口，搜索返回 {len(hits)} 个 115 候选）"
-            except Exception as search_err:  # noqa: BLE001
-                detail["pansou"] = f"不可用：{err}；{search_err}"
+                health = client.health()
+                plugins = health.get("plugins") or []
+                reports.append(f"{base} 可用（插件 {len(plugins)} 个）")
+            except Exception as err:  # noqa: BLE001
+                reports.append(f"{base} 不可用：{err}")
+        detail["pansou"] = "；".join(reports)
+        if self._config.get("pansou_proxy"):
+            detail["pansou_proxy"] = f"已配置 {self._config['pansou_proxy']}"
         try:
             data = FbzClient(self._config).mounts()
             detail["fbz"] = f"可用，已有挂载 {len(data.get('items') or [])} 项"
@@ -827,8 +891,14 @@ class PanSouFBZ(_PluginBase):
                 stats["searched"] += 1
                 try:
                     candidates = pansou.search_115(keyword)
+                    stats["search_ok"] = stats.get("search_ok", 0) + 1
                 except Exception as err:  # noqa: BLE001
                     stats["failed"] += 1
+                    if not stats.get("search_ok"):
+                        # 一条都没搜成，多半是盘搜地址不可用，整轮中止只报一次
+                        errors.append(f"盘搜不可用，已中止本轮：{err}")
+                        self._log("ERROR", f"盘搜不可用，已中止本轮：{err}")
+                        break
                     errors.append(f"《{item.get('name')}》搜索失败：{err}")
                     self._log("WARN", f"搜索失败：《{item.get('name')}》：{err}")
                     continue
@@ -943,8 +1013,13 @@ class PanSouFBZ(_PluginBase):
                 self._progress = f"重搜《{saved.get('title')}》"
                 try:
                     candidates = pansou.search_115(keyword)
+                    stats["search_ok"] = stats.get("search_ok", 0) + 1
                 except Exception as err:  # noqa: BLE001
                     stats["failed"] += 1
+                    if not stats.get("search_ok"):
+                        errors.append(f"盘搜不可用，已中止本轮：{err}")
+                        self._log("ERROR", f"盘搜不可用，已中止本轮：{err}")
+                        break
                     errors.append(f"《{saved.get('title')}》重搜失败：{err}")
                     continue
                 candidates = [c for c in candidates if c.get("shareCode") != code]

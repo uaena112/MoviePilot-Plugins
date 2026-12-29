@@ -141,7 +141,7 @@ CONFIG = {
 
 def _fake_api(calls, search_results, mounts_rounds):
     """构造按 URL 分发的假接口。"""
-    def _request(method, url, timeout=20, headers=None, payload=None):
+    def _request(method, url, timeout=20, headers=None, payload=None, proxy=""):
         calls.append((method, url, payload))
         if url.endswith("/api/health"):
             return {"status": "ok", "plugins": ["pansearch"]}
@@ -210,12 +210,51 @@ class TestHelpers(unittest.TestCase):
         ranked = plugin_module._rank_candidates(candidates, sub, True, True)
         self.assertEqual([row["shareCode"] for row in ranked], ["c3"])
 
+    def test_split_endpoints(self):
+        self.assertEqual(
+            plugin_module._split_endpoints("https://a.com, b:8888\nhttp://c:80/"),
+            ["https://a.com", "http://b:8888", "http://c:80"],
+        )
+        self.assertEqual(plugin_module._split_endpoints(""), [])
+
     def test_expired(self):
         self.assertTrue(plugin_module._is_expired({"status": "expired"}, time.time()))
         self.assertTrue(plugin_module._is_expired(
             {"status": "idle", "expiredAt": int(time.time()) - 60}, time.time()))
         self.assertFalse(plugin_module._is_expired(
             {"status": "idle", "expiredAt": -1, "lastError": ""}, time.time()))
+
+
+class TestEndpoints(unittest.TestCase):
+    def test_failover(self):
+        calls = []
+
+        def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
+            calls.append((url, proxy))
+            if "blocked" in url:
+                raise plugin_module._HttpError("被网关拦截（HTTP 403）")
+            return {"code": 0, "data": {"merged_by_type": {"115": [
+                {"url": "https://115.com/s/ok1234", "password": "", "note": "示例剧 2024"}]}}}
+
+        plugin_module._request_json = fake
+        client = plugin_module.PanSouClient({
+            "pansou_url": "http://blocked:1, http://good:2", "pansou_proxy": "http://proxy:7890",
+        })
+        self.assertEqual(client.endpoints, ["http://blocked:1", "http://good:2"])
+        hits = client.search_115("示例剧")
+        self.assertEqual(hits[0]["shareCode"], "ok1234")
+        self.assertEqual(client.base, "http://good:2")
+        self.assertTrue(all(proxy == "http://proxy:7890" for _, proxy in calls))
+
+    def test_all_fail_message(self):
+        def fake(*args, **kwargs):
+            raise plugin_module._HttpError("boom")
+
+        plugin_module._request_json = fake
+        client = plugin_module.PanSouClient({"pansou_url": "http://a:1, http://b:2"})
+        with self.assertRaises(plugin_module._HttpError) as ctx:
+            client.search_115("kw")
+        self.assertIn("所有盘搜地址都不可用", str(ctx.exception))
 
 
 class TestFlow(unittest.TestCase):
