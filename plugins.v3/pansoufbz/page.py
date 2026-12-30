@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import html as html_lib
 from typing import Any, Dict, List, Optional
 
 MAX_ROWS = 300
 MAX_ERRORS = 8
 MAX_LOG_LINES = 120
+MAX_MANUAL_ROWS = 100
 
 _ACTION_COLORS = {
     "已入库": "success",
@@ -88,6 +90,13 @@ def build_form() -> List[dict]:
                         "persistent-hint": True,
                     },
                 }], cols=12, md=6),
+            ),
+
+            _section("手动搜索（不依赖订阅）"),
+            _row(
+                _text("manual_keyword", "手动搜索关键词",
+                      "输入片名或关键词，修改后点保存会自动去盘搜搜 115 分享；结果在详情页「手动搜索」里查看并复制链接",
+                      md=8),
             ),
 
             _section("盘搜（PanSou）"),
@@ -234,11 +243,160 @@ def _logs_panel(logs: List[str]) -> dict:
     }
 
 
+def _copy_link_html(link: str) -> str:
+    """生成「链接文本 + 复制按钮」的 HTML：按钮点击走剪贴板，失败可手动选中复制。"""
+    text = html_lib.escape(link)
+    attr = html_lib.escape(link, quote=True)
+    onclick = (
+        "(function(b){var t=b.getAttribute('data-link');"
+        "var done=function(){b.textContent='已复制';setTimeout(function(){b.textContent='复制'},1500)};"
+        "var fallback=function(){var a=document.createElement('textarea');a.value=t;"
+        "a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.focus();a.select();"
+        "var ok=false;try{ok=document.execCommand('copy')}catch(e){}document.body.removeChild(a);if(ok){done()}};"
+        "if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done,fallback)}"
+        "else{fallback()}})(this)"
+    )
+    return (
+        '<div style="display:flex;align-items:center;gap:6px;min-width:240px">'
+        f'<span style="user-select:all;word-break:break-all;font-size:12px;line-height:1.35">{text}</span>'
+        f'<button type="button" data-link="{attr}" onclick="{onclick}" '
+        'style="flex:0 0 auto;border:1px solid currentColor;border-radius:4px;padding:2px 6px;'
+        'font-size:12px;line-height:1.4;background:transparent;color:inherit;cursor:pointer">复制</button>'
+        '</div>'
+    )
+
+
+def _manual_row(item: dict) -> dict:
+    """手动搜索结果的一行：标题、可复制链接、提取码、发布时间。"""
+    link = str(item.get("url") or "")
+    link_cell = (
+        [{"component": "div", "html": _copy_link_html(link)}]
+        if link else [{"component": "span", "text": "-"}]
+    )
+    return {
+        "component": "tr",
+        "content": [
+            {"component": "td", "content": [{"component": "span", "text": str(item.get("note") or "（无标题）")}]},
+            {"component": "td", "content": link_cell},
+            {"component": "td", "content": [{"component": "span", "text": str(item.get("password") or "-")}]},
+            {"component": "td", "content": [{"component": "span", "text": str(item.get("datetime") or "-")}]},
+        ],
+    }
+
+
+def _manual_section(plugin_id: str, manual: dict, progress: str) -> List[dict]:
+    """生成详情页的手动搜索区域。"""
+    keyword = str(manual.get("keyword") or "")
+    items = manual.get("items") or []
+    out: List[dict] = [{
+        "component": "div",
+        "props": {"class": "text-subtitle-1 font-weight-bold mt-4 mb-2"},
+        "text": "手动搜索",
+    }, {
+        "component": "VAlert",
+        "props": {
+            "type": "info",
+            "variant": "tonal",
+            "density": "compact",
+            "class": "mb-2",
+            "text": "在插件设置「手动搜索关键词」输入片名并保存，会自动搜索盘搜并在这里列出 115 分享链接；也可点下方按钮重搜当前关键词。",
+        },
+    }, {
+        "component": "div",
+        "props": {"class": "d-flex align-center flex-wrap ga-2 mb-2"},
+        "content": [{
+            "component": "VBtn",
+            "props": {
+                "color": "primary",
+                "variant": "tonal",
+                "size": "small",
+                "prepend-icon": "mdi-magnify",
+                "disabled": bool(progress),
+            },
+            "text": "重搜当前关键词" if keyword else "搜索当前关键词",
+            "events": {"click": {"api": f"plugin/{plugin_id}/manual_search", "method": "post", "params": {}}},
+        }],
+    }]
+    if not manual.get("finished_at"):
+        out.append({
+            "component": "VAlert",
+            "props": {
+                "type": "info",
+                "variant": "tonal",
+                "density": "compact",
+                "class": "mb-2",
+                "text": "还没有手动搜索记录。先在插件设置里填写「手动搜索关键词」并保存。",
+            },
+        })
+        return out
+
+    chips = [
+        _stat_chip("关键词", keyword or "-", "primary"),
+        _stat_chip("115 分享", len(items), "success" if items else "grey"),
+    ]
+    out.append({"component": "div", "props": {"class": "d-flex align-center flex-wrap mb-2"}, "content": chips})
+    out.append({
+        "component": "div",
+        "props": {"class": "text-caption text-medium-emphasis mb-2"},
+        "text": f"上次手动搜索 {manual.get('finished_at') or ''}，耗时 {manual.get('duration_seconds', 0)} 秒",
+    })
+    if manual.get("error"):
+        out.append({
+            "component": "VAlert",
+            "props": {
+                "type": "warning",
+                "variant": "tonal",
+                "density": "compact",
+                "class": "mb-2",
+                "text": f"搜索失败：{manual.get('error')}",
+            },
+        })
+    if items:
+        table = {
+            "component": "VTable",
+            "props": {"density": "compact", "hover": True},
+            "content": [
+                {
+                    "component": "thead",
+                    "content": [{
+                        "component": "tr",
+                        "content": [
+                            {"component": "th", "text": "资源标题"},
+                            {"component": "th", "text": "分享链接（含提取码，点「复制」）"},
+                            {"component": "th", "text": "提取码"},
+                            {"component": "th", "text": "发布时间"},
+                        ],
+                    }],
+                },
+                {"component": "tbody", "content": [_manual_row(item) for item in items[:MAX_MANUAL_ROWS]]},
+            ],
+        }
+        out.append({
+            "component": "div",
+            "props": {"class": "text-subtitle-2 font-weight-bold mt-3 mb-2"},
+            "text": f"搜索结果（{len(items)} 条）",
+        })
+        out.append(table)
+    elif not manual.get("error"):
+        out.append({
+            "component": "VAlert",
+            "props": {
+                "type": "info",
+                "variant": "tonal",
+                "density": "compact",
+                "class": "mb-2",
+                "text": "没有搜到 115 分享，换个关键词再试试。",
+            },
+        })
+    return out
+
+
 def build_page(
     plugin_id: str,
     result: Optional[dict],
     progress: str,
     logs: List[str],
+    manual: Optional[dict] = None,
 ) -> List[dict]:
     """生成入库明细 / 运行日志详情页。"""
     header: List[dict] = []
@@ -286,8 +444,10 @@ def build_page(
         ],
     }
 
+    manual_nodes = _manual_section(plugin_id, manual or {}, progress)
+
     if result is None:
-        return header + [actions, {
+        return header + [actions] + manual_nodes + [{
             "component": "VAlert",
             "props": {
                 "type": "info",
@@ -304,7 +464,7 @@ def build_page(
         "text": f"上次{mode} {result.get('finished_at') or ''}，耗时 {stats.get('duration_seconds', 0)} 秒",
     })
 
-    out: List[dict] = header + [actions]
+    out: List[dict] = header + [actions] + manual_nodes
     if result.get("mode") == "sync":
         chips = [
             _stat_chip("订阅", stats.get("subscriptions", 0)),

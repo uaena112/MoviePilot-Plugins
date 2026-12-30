@@ -26,16 +26,19 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.0.6"
+PLUGIN_VERSION = "1.0.7"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
+MANUAL_FILE = "manual.json"
 LOG_FILE = "history.log"
 MAX_LOG_LINES = 400
 PAGE_LOG_LINES = 120
+MAX_MANUAL_ITEMS = 100
 
 SYNC_JOB_ID = "sync"
 CHECK_JOB_ID = "check"
+MANUAL_JOB_ID = "manual"
 
 # 盘搜没有官方公共实例，留空时回落到这个社区实例；建议自建后填自己的地址
 DEFAULT_PANSOU_URL = "https://so.252035.xyz"
@@ -65,6 +68,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pansou_timeout": 20,
     "max_candidates": 3,
     "max_items": 20,
+    # 手动搜索：在设置里填关键词保存即自动搜一次，结果在详情页展示
+    "manual_keyword": "",
     # FBZ
     "fbz_url": "",
     "fbz_token": "",
@@ -155,6 +160,7 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["max_items"] = max(1, min(200, cfg["max_items"]))
     cfg["pansou_channels"] = _to_str_list(cfg.get("pansou_channels"))
     cfg["pansou_plugins"] = _to_str_list(cfg.get("pansou_plugins"))
+    cfg["manual_keyword"] = str(cfg.get("manual_keyword") or "").strip()
     cfg["pansou_url"] = str(cfg.get("pansou_url") or "").strip()
     cfg["pansou_proxy"] = str(cfg.get("pansou_proxy") or "").strip()
     cfg["fbz_url"] = str(cfg.get("fbz_url") or "").strip().rstrip("/")
@@ -565,6 +571,18 @@ def _extract_115(data: Any) -> List[dict]:
     return items
 
 
+def _manual_search_item(candidate: dict) -> dict:
+    """把盘搜候选整理成手动搜索结果：展示用标题与可直接复制的完整分享链接。"""
+    link = _normalize_link(candidate.get("url") or "", candidate.get("password") or "")
+    return {
+        "note": str(candidate.get("note") or "").strip(),
+        "url": link,
+        "password": str(candidate.get("password") or "").strip(),
+        "shareCode": str(candidate.get("shareCode") or _share_code_from_url(link)),
+        "datetime": str(candidate.get("datetime") or "").strip(),
+    }
+
+
 class FbzClient:
     """FBZ 115 免转存分享接口客户端。"""
 
@@ -835,6 +853,7 @@ class PanSouFBZ(_PluginBase):
     _config: Dict[str, Any]
     _stop_event: Optional[threading.Event] = None
     _sync_lock: Optional[threading.Lock] = None
+    _manual_lock: Optional[threading.Lock] = None
     _log_lock: Optional[threading.Lock] = None
     _state_lock: Optional[threading.Lock] = None
     _progress = ""
@@ -844,6 +863,7 @@ class PanSouFBZ(_PluginBase):
         self._config = dict(DEFAULT_CONFIG)
         self._log_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._manual_lock = threading.Lock()
 
     # -- 生命周期 ------------------------------------------------------
 
@@ -854,6 +874,7 @@ class PanSouFBZ(_PluginBase):
         self._enabled = self._config["enabled"]
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
+        self._manual_lock = threading.Lock()
         self._progress = ""
         if self._config.get("onlyonce"):
             self._config["onlyonce"] = False
@@ -862,6 +883,11 @@ class PanSouFBZ(_PluginBase):
                 self._queue_job(SYNC_JOB_ID, self.run_sync, "盘搜订阅入库：搜索入库")
             else:
                 logger.warning("盘搜订阅入库：插件未启用，已忽略立即执行")
+        manual_keyword = str(self._config.get("manual_keyword") or "").strip()
+        if manual_keyword and self._enabled:
+            previous = self._load_manual() or {}
+            if manual_keyword != str(previous.get("keyword") or "").strip() or previous.get("error"):
+                self._queue_job(MANUAL_JOB_ID, self.run_manual_search, "盘搜订阅入库：手动搜索")
 
     def get_state(self) -> bool:
         """返回插件是否启用。"""
@@ -881,6 +907,14 @@ class PanSouFBZ(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "立即按订阅搜索 115 资源并推送到 FBZ",
+                "response_model": Response,
+            },
+            {
+                "path": "/manual_search",
+                "endpoint": self.api_manual_search,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "按手动关键词搜索盘搜并返回 115 分享链接",
                 "response_model": Response,
             },
             {
@@ -954,13 +988,14 @@ class PanSouFBZ(_PluginBase):
             self._load_result(),
             self._progress,
             self._read_logs(PAGE_LOG_LINES),
+            self._load_manual(),
         )
 
     def stop_service(self) -> None:
         """通知正在执行的任务尽快结束，并取消尚未执行的一次性任务。"""
         if self._stop_event is not None:
             self._stop_event.set()
-        for job_id in (SYNC_JOB_ID, CHECK_JOB_ID):
+        for job_id in (SYNC_JOB_ID, CHECK_JOB_ID, MANUAL_JOB_ID):
             try:
                 scheduler_sdk.remove_plugin_once_job(self.__class__.__name__, job_id)
             except Exception as err:  # noqa: BLE001 - 调度器未运行不影响停止
@@ -1036,6 +1071,68 @@ class PanSouFBZ(_PluginBase):
         ok = not any(str(value).startswith("不可用") for value in detail.values())
         self._log("INFO" if ok else "WARN", f"连通性探测：{detail}")
         return Response(success=ok, message="；".join(f"{k} {v}" for k, v in detail.items()), data=detail)
+
+    def api_manual_search(self, keyword: str = "") -> Response:
+        """按手动关键词搜索盘搜，返回 115 分享链接并保存结果供详情页展示。"""
+        kw = str(keyword or "").strip() or str(self._config.get("manual_keyword") or "").strip()
+        if not kw:
+            return Response(
+                success=False,
+                message="请先在插件设置的「手动搜索关键词」填写片名并保存",
+                data={},
+            )
+        if self._manual_lock is not None and self._manual_lock.locked():
+            return Response(success=False, message="已有手动搜索正在执行，请稍候", data={})
+        result = self.run_manual_search(kw)
+        if result is None:
+            return Response(success=False, message="已有手动搜索正在执行，请稍候", data={})
+        if result.get("error"):
+            return Response(success=False, message=f"手动搜索失败：{result['error']}", data=result)
+        count = int(result.get("count") or 0)
+        message = f"《{kw}》搜到 {count} 条 115 分享" if count else f"《{kw}》没有搜到 115 分享"
+        return Response(success=True, message=message, data=result)
+
+    # -- 手动搜索 ------------------------------------------------------
+
+    def run_manual_search(self, keyword: str = "") -> Optional[dict]:
+        """按关键词搜盘搜（仅 115），把分享链接写入 manual.json 供详情页展示复制。"""
+        kw = str(keyword or "").strip() or str(self._config.get("manual_keyword") or "").strip()
+        if not kw:
+            logger.warning("盘搜订阅入库：手动搜索关键词为空，已忽略")
+            return None
+        lock = self._manual_lock
+        if lock is None:
+            lock = threading.Lock()
+            self._manual_lock = lock
+        if not lock.acquire(blocking=False):
+            logger.info("盘搜订阅入库：已有手动搜索在执行，跳过本次")
+            return None
+        started = time.time()
+        items: List[dict] = []
+        error = ""
+        self._progress = f"手动搜索：{kw}"
+        try:
+            candidates = PanSouClient(self._config).search_115(kw)
+            items = [_manual_search_item(candidate) for candidate in candidates[:MAX_MANUAL_ITEMS]]
+        except Exception as err:  # noqa: BLE001 - 错误回传给页面，不中断宿主
+            error = str(err)
+        finally:
+            self._progress = ""
+            result = {
+                "keyword": kw,
+                "finished_at": _now_text(),
+                "duration_seconds": round(time.time() - started, 1),
+                "count": len(items),
+                "items": items,
+                "error": error,
+            }
+            self._save_manual(result)
+            lock.release()
+        if error:
+            self._log("WARN", f"手动搜索《{kw}》失败：{error}")
+        else:
+            self._log("INFO", f"手动搜索《{kw}》：{len(items)} 条 115 分享（{result['duration_seconds']} 秒）")
+        return result
 
     # -- 搜索入库 ------------------------------------------------------
 
@@ -1624,6 +1721,29 @@ class PanSouFBZ(_PluginBase):
         try:
             if path.exists():
                 return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def _save_manual(self, result: dict) -> None:
+        """保存最近一次手动搜索结果。"""
+        path = self.get_data_path() / MANUAL_FILE
+        try:
+            with self._state_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(path)
+        except OSError as err:
+            logger.warning(f"盘搜订阅入库：手动搜索结果写入失败：{err}")
+
+    def _load_manual(self) -> Optional[dict]:
+        """读取最近一次手动搜索结果。"""
+        path = self.get_data_path() / MANUAL_FILE
+        try:
+            with self._state_lock:
+                if path.exists():
+                    return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         return None

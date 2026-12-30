@@ -112,6 +112,7 @@ _install_host_stubs()
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 import pansoufbz as plugin_module  # noqa: E402
+from pansoufbz import page as page_module  # noqa: E402
 
 import app.sdk.queries as queries_stub  # noqa: E402
 
@@ -435,7 +436,97 @@ class TestFlow(unittest.TestCase):
         json.dumps(form)
         self.assertTrue(form)
         self.assertIn("enabled", defaults)
+        self.assertIn("manual_keyword", defaults)
         json.dumps(plugin.get_page())
+
+
+class TestManualSearch(unittest.TestCase):
+    def setUp(self):
+        self.queue_calls = []
+        self._orig_add = plugin_module.scheduler_sdk.add_plugin_once_job
+
+        def fake_add(plugin_id, job_id, func, name, delay_seconds=3):
+            self.queue_calls.append(job_id)
+            return True
+
+        plugin_module.scheduler_sdk.add_plugin_once_job = fake_add
+
+    def tearDown(self):
+        plugin_module.scheduler_sdk.add_plugin_once_job = self._orig_add
+
+    def test_manual_search_returns_links_and_page_copy(self):
+        seen = {}
+
+        def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
+            seen["payload"] = payload
+            return {"code": 0, "data": {"merged_by_type": {"115": [
+                {"url": "https://115cdn.com/s/manual01", "password": "AB12",
+                 "note": "手动剧 2026 1080p 全集", "datetime": "2026-12-29T00:00:00Z"},
+                {"url": "https://115.com/s/manual02", "password": "",
+                 "note": "手动剧 2026 4K", "datetime": "2026-12-28T00:00:00Z"},
+            ]}}}
+
+        plugin_module._request_json = fake
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, manual_keyword="手动剧"))
+        self.assertIn(plugin_module.MANUAL_JOB_ID, self.queue_calls)
+        resp = plugin.api_manual_search()
+        self.assertTrue(resp.success)
+        self.assertIn("2", resp.message)
+        self.assertEqual(seen["payload"]["kw"], "手动剧")
+        data = json.loads((plugin.get_data_path() / plugin_module.MANUAL_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["items"][0]["url"], "https://115cdn.com/s/manual01?password=AB12")
+        self.assertEqual(data["items"][0]["password"], "AB12")
+        # 详情页渲染：链接与复制按钮都要出现，且 HTML 可被 JSON 序列化
+        page = plugin.get_page()
+        raw = json.dumps(page, ensure_ascii=False)
+        self.assertIn("manual01?password=AB12", raw)
+        self.assertIn("复制", raw)
+        self.assertIn("手动剧 2026 1080p 全集", raw)
+
+    def test_manual_search_without_keyword(self):
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG))
+        resp = plugin.api_manual_search()
+        self.assertFalse(resp.success)
+        self.assertIn("手动搜索关键词", resp.message)
+
+    def test_manual_search_error_saved(self):
+        def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
+            raise plugin_module._HttpError("被网关拦截（HTTP 403）")
+
+        plugin_module._request_json = fake
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, manual_keyword="坏掉的"))
+        resp = plugin.api_manual_search()
+        self.assertFalse(resp.success)
+        self.assertIn("手动搜索失败", resp.message)
+        data = json.loads((plugin.get_data_path() / plugin_module.MANUAL_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(data["keyword"], "坏掉的")
+        self.assertIn("被网关拦截", data["error"])
+
+    def test_same_keyword_not_requeued(self):
+        def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
+            return {"code": 0, "data": {"merged_by_type": {"115": [
+                {"url": "https://115.com/s/onlyone", "password": "", "note": "单条"}]}}}
+
+        plugin_module._request_json = fake
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, manual_keyword="只搜一次"))
+        plugin.run_manual_search()
+        self.queue_calls.clear()
+        # 同一关键词再次保存，不重复自动搜索
+        plugin.init_plugin(dict(CONFIG, manual_keyword="只搜一次"))
+        self.assertNotIn(plugin_module.MANUAL_JOB_ID, self.queue_calls)
+        # 换关键词则自动搜一次
+        plugin.init_plugin(dict(CONFIG, manual_keyword="换个名字"))
+        self.assertIn(plugin_module.MANUAL_JOB_ID, self.queue_calls)
+
+    def test_copy_html_escapes_link(self):
+        html = page_module._copy_link_html("https://115.com/s/x?a=1&b=\"2\"")
+        self.assertIn("&amp;b=&quot;2&quot;", html)
+        self.assertIn("navigator.clipboard", html)
 
 
 if __name__ == "__main__":
