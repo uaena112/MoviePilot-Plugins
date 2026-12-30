@@ -6,7 +6,7 @@
           <v-icon color="primary" class="mr-2">mdi-magnify</v-icon>盘搜搜索
         </div>
         <div class="text-body-2 text-medium-emphasis mt-1">
-          手动搜索盘搜 115 分享，或直接调用 FBZ 资源源（HDHive 缺集补缺）；结果可复制、免转存分享入库或转存到网盘。
+          直接搜盘搜的 115 分享，结果可复制链接，也可一键推送到 FBZ。
         </div>
       </div>
       <v-chip v-if="state?.count" color="primary" variant="tonal" size="small">
@@ -16,17 +16,6 @@
 
     <v-card variant="flat" rounded="lg" class="pa-3 pa-md-4 mb-4 search-card">
       <div class="d-flex flex-column flex-md-row ga-3 align-stretch align-md-center">
-        <v-btn-toggle
-          v-model="searchSource"
-          mandatory
-          divided
-          variant="outlined"
-          color="primary"
-          class="source-toggle"
-        >
-          <v-btn value="pansou" prepend-icon="mdi-cloud-search-outline">盘搜 115</v-btn>
-          <v-btn value="fbz" prepend-icon="mdi-database-search-outline">FBZ 资源源</v-btn>
-        </v-btn-toggle>
         <v-text-field
           v-model="keyword"
           label="片名 / 关键词"
@@ -56,25 +45,14 @@
     </v-card>
 
     <v-alert
-      v-if="state && state.source !== 'fbz' && state.cloud115Configured === false"
+      v-if="state && state.cloud115Configured === false"
       type="info"
       variant="tonal"
       density="compact"
       class="mb-4"
       icon="mdi-cloud-alert"
     >
-      还没有配置 115 Cookie / 转存目录，点「转存到 115 网盘」会失败；可在搜索时切到「FBZ 资源源」，或在插件设置的「115 网盘原生转存」里填写 Cookie。
-    </v-alert>
-
-    <v-alert
-      v-if="searchSource === 'fbz' && state && state.fbzSourceConfigured === false"
-      type="warning"
-      variant="tonal"
-      density="compact"
-      class="mb-4"
-      icon="mdi-database-alert-outline"
-    >
-      还没有配置 FBZ 地址 / API Token，FBZ 资源源搜索和入库需要先在插件设置里填写。
+      还没有配置 115 Cookie / 转存目录，点「转存到 115 网盘」会失败；需要到插件设置的「115 网盘原生转存」里填写。
     </v-alert>
 
     <v-alert v-if="errorMessage" type="error" variant="tonal" class="mb-4" closable @click:close="errorMessage = ''">
@@ -113,7 +91,7 @@
         border="start"
         class="mb-4"
       >
-        输入片名或关键词点搜索：盘搜模式返回 115 分享链接，FBZ 资源源模式会先匹配 TMDB 条目再返回可入库资源。
+        输入片名或关键词点搜索，就会返回盘搜里的 115 分享链接。
       </v-alert>
 
       <v-alert
@@ -131,49 +109,31 @@
         variant="tonal"
         class="mb-4"
       >
-        《{{ state.keyword }}》没有搜到可用资源，换个关键词或稍后再试。
+        《{{ state.keyword }}》没有搜到 115 分享，换个关键词或稍后再试。
       </v-alert>
 
       <div v-else class="result-list">
         <v-card
           v-for="(item, index) in items"
-          :key="item.slug || item.shareCode || index"
+          :key="item.shareCode || index"
           variant="outlined"
           rounded="lg"
           class="mb-3 result-item"
-          :class="{ 'is-invalid': item.kind === 'fbz' && item.validateStatus === 'invalid' }"
         >
           <v-card-text class="pb-2">
             <div class="d-flex align-start ga-2">
               <v-chip size="x-small" color="primary" variant="flat" class="mt-1">{{ index + 1 }}</v-chip>
               <div class="flex-grow-1 min-width-0">
-                <div class="text-subtitle-1 font-weight-medium text-wrap">{{ item.note || item.title || item.shareCode || '未命名资源' }}</div>
+                <div class="text-subtitle-1 font-weight-medium text-wrap">{{ item.note || item.shareCode || '未命名资源' }}</div>
                 <div class="d-flex flex-wrap align-center ga-2 mt-2">
-                  <template v-if="item.kind === 'fbz'">
-                    <v-chip v-if="item.panLabel" size="x-small" color="primary" variant="tonal">{{ item.panLabel }}</v-chip>
-                    <v-chip v-if="item.pointsLabel" size="x-small" color="secondary" variant="tonal">{{ item.pointsLabel }}</v-chip>
-                    <v-chip v-if="item.shareSize" size="x-small" variant="outlined">{{ item.shareSize }}</v-chip>
-                    <v-chip v-if="item.validateStatus === 'invalid'" size="x-small" color="error" variant="tonal">已失效</v-chip>
-                    <v-chip v-else-if="item.validateStatus === 'valid'" size="x-small" color="success" variant="tonal">有效</v-chip>
-                    <v-chip v-if="item.supportedByFbz === false" size="x-small" color="warning" variant="tonal">FBZ 不支持</v-chip>
-                    <span v-if="item.matchedTitle" class="text-caption text-medium-emphasis">{{ item.matchedTitle }} · {{ item.mediaType === 'tv' ? '剧集' : '电影' }}</span>
-                  </template>
-                  <template v-else>
-                    <v-chip v-if="item.password" size="x-small" color="secondary" variant="tonal">
-                      提取码 {{ item.password }}
-                    </v-chip>
-                    <v-chip v-if="item.shareCode" size="x-small" variant="outlined">115 · {{ item.shareCode }}</v-chip>
-                    <span v-if="item.datetime" class="text-caption text-medium-emphasis">{{ item.datetime }}</span>
-                  </template>
-                </div>
-                <div v-if="item.kind === 'fbz' && item.tags?.length" class="d-flex flex-wrap ga-1 mt-2">
-                  <v-chip v-for="(tag, ti) in item.tags" :key="ti" size="x-small" variant="tonal">
-                    {{ typeof tag === 'object' ? (tag.label || '') : tag }}
+                  <v-chip v-if="item.password" size="x-small" color="secondary" variant="tonal">
+                    提取码 {{ item.password }}
                   </v-chip>
+                  <v-chip v-if="item.shareCode" size="x-small" variant="outlined">115 · {{ item.shareCode }}</v-chip>
+                  <span v-if="item.datetime" class="text-caption text-medium-emphasis">{{ item.datetime }}</span>
                 </div>
-                <div v-if="item.remark" class="text-caption text-medium-emphasis mt-2">{{ item.remark }}</div>
                 <div class="link-box mt-2">
-                  <span class="link-text">{{ item.kind === 'fbz' ? (item.copyText || item.url || item.slug) : item.url }}</span>
+                  <span class="link-text">{{ item.url }}</span>
                 </div>
               </div>
             </div>
@@ -186,7 +146,7 @@
               prepend-icon="mdi-content-copy"
               @click="copyLink(item)"
             >
-              {{ item.kind === 'fbz' && !item.url ? '复制资源信息' : '复制链接' }}
+              复制链接
             </v-btn>
             <v-btn
               size="small"
@@ -194,10 +154,10 @@
               color="primary"
               prepend-icon="mdi-cloud-upload-outline"
               :loading="isPushing(index, 'transfer')"
-              :disabled="isPushing(index, 'transfer') || isPushing(index, 'share') || item.supportedByFbz === false"
+              :disabled="isPushing(index, 'transfer') || isPushing(index, 'share')"
               @click="pushShare(item, index, 'transfer')"
             >
-              {{ item.kind === 'fbz' ? '转存到云盘' : '转存到 115 网盘' }}
+              转存到 115 网盘
             </v-btn>
             <v-btn
               size="small"
@@ -205,7 +165,7 @@
               color="secondary"
               prepend-icon="mdi-link-variant-plus"
               :loading="isPushing(index, 'share')"
-              :disabled="isPushing(index, 'transfer') || isPushing(index, 'share') || item.supportedByFbz === false"
+              :disabled="isPushing(index, 'transfer') || isPushing(index, 'share')"
               @click="pushShare(item, index, 'share')"
             >
               免转存分享入库
@@ -241,7 +201,6 @@ const props = defineProps({
 })
 
 const keyword = ref('')
-const searchSource = ref('pansou')
 const searching = ref(false)
 const errorMessage = ref('')
 const state = ref(null)
@@ -267,7 +226,6 @@ async function loadLatest() {
     if (data && typeof data === 'object' && Object.keys(data).length) {
       state.value = data
       if (!keyword.value && data.keyword) keyword.value = data.keyword
-      if (data.source || data.defaultSource) searchSource.value = data.source || data.defaultSource
     }
   } catch (err) {
     // 首次使用还没有结果文件，静默忽略
@@ -292,14 +250,12 @@ async function searchWith(kw) {
   pushResults && Object.keys(pushResults).forEach(k => delete pushResults[k])
   try {
     const data = await props.api.post(`${basePath()}/manual_search`, null, {
-      params: { keyword: text, source: searchSource.value },
+      params: { keyword: text },
       feedback: 'silent',
-      timeout: 180000,
+      timeout: 120000,
     })
     state.value = data || {}
-    const src = data?.source || searchSource.value
-    const unit = src === 'fbz' ? '条 FBZ 资源' : '条 115 分享'
-    toast(`《${text}》搜到 ${Number(data?.count || 0)} ${unit}`)
+    toast(`《${text}》搜到 ${Number(data?.count || 0)} 条 115 分享`)
   } catch (err) {
     errorMessage.value = err?.message ? String(err.message) : String(err)
   } finally {
@@ -333,10 +289,8 @@ async function copyText(text) {
 }
 
 async function copyLink(item) {
-  const text = item.kind === 'fbz' ? (item.url || item.copyText || item.title || '') : (item.url || '')
-  const ok = await copyText(text)
-  const label = item.kind === 'fbz' && !item.url ? '资源信息' : '分享链接'
-  toast(ok ? `${label}已复制` : '复制失败，请长按内容手动复制', ok ? 'success' : 'warning')
+  const ok = await copyText(item.url || '')
+  toast(ok ? '分享链接已复制' : '复制失败，请长按链接手动复制', ok ? 'success' : 'warning')
 }
 
 function pushKey(index) {
@@ -353,33 +307,17 @@ async function pushShare(item, index, mode) {
   if (pushing[flag]) return
   pushing[flag] = true
   try {
-    const params = {
-      url: item.url || '',
-      password: item.password || '',
-      note: item.note || '',
-      mode,
-      source: item.kind === 'fbz' ? 'fbz' : 'pansou',
-    }
-    if (item.kind === 'fbz') {
-      Object.assign(params, {
-        provider_id: item.providerId || '',
-        slug: item.slug || '',
-        pan_type: item.panType || '',
-        media_type: item.mediaType || '',
-        tmdb_id: item.tmdbId || '',
-        series_id: item.seriesId ?? '',
-        resource_title: item.title || '',
-        expected_points: item.effectivePoints || 0,
-        title: item.title || '',
-        subfolder_name: item.title || '',
-      })
-    }
     const data = await props.api.post(`${basePath()}/push`, null, {
-      params,
+      params: {
+        url: item.url || '',
+        password: item.password || '',
+        note: item.note || '',
+        mode,
+      },
       feedback: 'silent',
-      timeout: 190000,
+      timeout: 120000,
     })
-    const message = data?.message || (mode === 'transfer' ? '已提交转存' : '已推送到 FBZ')
+    const message = data?.message || (mode === 'transfer' ? '已转存到 115 网盘' : '已推送到 FBZ')
     pushResults[key] = { ok: true, message }
     toast(message)
   } catch (err) {
@@ -395,16 +333,6 @@ onMounted(loadLatest)
 </script>
 
 <style scoped>
-.source-toggle {
-  height: 48px;
-  flex-shrink: 0;
-}
-.source-toggle :deep(.v-btn) {
-  height: 48px;
-}
-.is-invalid {
-  opacity: 0.65;
-}
 .search-card {
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
 }
