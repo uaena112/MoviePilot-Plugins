@@ -1,0 +1,56 @@
+name: Release PanSouFBZ 1.1.0
+on:
+  push:
+    paths:
+      - .github/workflows/pansou-110.yml
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and apply v1.1.0 payload
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/JtNKvkDthm" -o /tmp/pansou110.tar.gz
+          ls -lh /tmp/pansou110.tar.gz
+          mkdir -p /tmp/pansou110
+          tar -xzf /tmp/pansou110.tar.gz -C /tmp/pansou110
+          cp -a /tmp/pansou110/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.v3.json plugins.v3/pansoufbz
+          git commit -m "feat(pansoufbz): 左侧栏独立盘搜搜索页，支持复制链接与 115 网盘转存推送 (v1.1.0)"
+          git push origin HEAD:main
+      - name: Publish PanSouFBZ release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, subprocess, zipfile
+          from pathlib import Path
+          meta = json.load(open("package.v3.json", encoding="utf-8"))["PanSouFBZ"]
+          version = meta["version"]
+          name = meta.get("name") or "PanSouFBZ"
+          desc = meta.get("description") or ""
+          tag = f"PanSouFBZ_v{version}"
+          asset = f"pansoufbz_v{version}.zip"
+          root = Path("plugins.v3/pansoufbz")
+          files = sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc")
+          with zipfile.ZipFile(asset, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in files:
+                  zf.writestr(p.relative_to(root).as_posix(), p.read_bytes())
+          print("built", asset, len(files), "files")
+          view = subprocess.run(["gh", "release", "view", tag], capture_output=True, text=True)
+          if view.returncode == 0:
+              subprocess.run(["gh", "release", "upload", tag, asset, "--clobber"], check=True)
+          else:
+              subprocess.run([
+                  "gh", "release", "create", tag, asset,
+                  "--title", f"{name} v{version}",
+                  "--notes", f"MoviePilot V3 插件「{name}」v{version}：{desc}",
+                  "--latest",
+              ], check=True)
+          PY
