@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.0.7"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -68,11 +68,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pansou_timeout": 20,
     "max_candidates": 3,
     "max_items": 20,
-    # 手动搜索：保留兼容旧配置，新入口在侧栏「盘搜搜索」页
+    # 手动搜索：在设置里填关键词保存即自动搜一次，结果在详情页展示
     "manual_keyword": "",
-    # 115 网盘原生转存（手动推送时使用）
-    "cloud115_cookie": "",
-    "cloud115_target_cid": "0",
     # FBZ
     "fbz_url": "",
     "fbz_token": "",
@@ -169,8 +166,6 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["fbz_url"] = str(cfg.get("fbz_url") or "").strip().rstrip("/")
     cfg["pansou_token"] = str(cfg.get("pansou_token") or "").strip()
     cfg["fbz_token"] = str(cfg.get("fbz_token") or "").strip()
-    cfg["cloud115_cookie"] = str(cfg.get("cloud115_cookie") or "").strip()
-    cfg["cloud115_target_cid"] = str(cfg.get("cloud115_target_cid") or "").strip() or "0"
     if cfg.get("fbz_library_type") not in LIBRARY_TYPES:
         cfg["fbz_library_type"] = "mixed"
     if cfg.get("fbz_nfo_source") not in NFO_SOURCES:
@@ -655,171 +650,6 @@ class FbzClient:
         )
 
 
-class Cloud115Client:
-    """115 网盘原生转存客户端：用 115 Cookie 调 webapi.115.com 把分享转存进自己的网盘。"""
-
-    WEBAPI_BASE = "https://webapi.115.com"
-    RECEIVE_BATCH_SIZE = 50
-
-    def __init__(self, config: dict) -> None:
-        self.cookie = self._normalize_cookie(str(config.get("cloud115_cookie") or ""))
-        self.target_cid = str(config.get("cloud115_target_cid") or "0").strip() or "0"
-        self.timeout = int(config.get("pansou_timeout") or 20)
-
-    @staticmethod
-    def _normalize_cookie(raw: str) -> str:
-        """校验并归一化 115 Cookie：至少需要 UID、CID、SEID。"""
-        text = str(raw or "").strip()
-        if not text:
-            return ""
-        fields: Dict[str, str] = {}
-        for part in text.split(";"):
-            item = part.strip()
-            if "=" not in item:
-                continue
-            key, value = item.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if key in ("UID", "CID", "SEID", "KID") and value:
-                fields[key] = value
-        uid = fields.get("UID", "").split("_")[0]
-        if not re.match(r"^[1-9][0-9]{0,19}$", uid) or not fields.get("CID") or not fields.get("SEID"):
-            raise _HttpError("115 Cookie 无效：需要包含 UID、CID、SEID（可从 115 网页请求头复制完整 Cookie）")
-        out = f"UID={fields['UID']}; CID={fields['CID']}; SEID={fields['SEID']}"
-        if fields.get("KID"):
-            out += f"; KID={fields['KID']}"
-        return out
-
-    def _headers(self) -> dict:
-        return {
-            "Accept": "application/json, text/plain, */*",
-            "User-Agent": "Mozilla/5.0",
-            "Referer": self.WEBAPI_BASE + "/",
-            "Cookie": self.cookie,
-        }
-
-    def _request(self, method: str, path: str, params: Optional[dict] = None,
-                 form: Optional[dict] = None) -> dict:
-        import requests
-
-        url = f"{self.WEBAPI_BASE}{path}"
-        try:
-            resp = requests.request(
-                method.upper(), url, params=params, data=form,
-                headers=self._headers(), timeout=self.timeout,
-            )
-        except Exception as err:  # noqa: BLE001
-            raise _HttpError(f"115 请求失败：{err}") from err
-        if resp.status_code >= 400:
-            raise _HttpError(f"115 返回 HTTP {resp.status_code}：{(resp.text or '')[:160]}")
-        try:
-            payload = resp.json()
-        except ValueError as err:
-            raise _HttpError(f"115 返回内容不是 JSON（HTTP {resp.status_code}）") from err
-        return payload if isinstance(payload, dict) else {}
-
-    @staticmethod
-    def _is_ok(payload: dict) -> bool:
-        state = payload.get("state")
-        return state is True or state == 1 or str(state) == "1" or str(state).lower() == "true"
-
-    @staticmethod
-    def _classify_error(payload: dict, default: str = "115 转存失败") -> str:
-        errno = _parse_int(payload.get("errno") or payload.get("errno") or payload.get("errcode")
-                           or payload.get("errNo") or payload.get("code"))
-        msg = str(payload.get("error") or payload.get("message") or payload.get("msg") or "").strip()
-        if errno in (99, 911, 990001, 40101004, 40101009, 40101010, 40101017, 40101032):
-            return "115 Cookie 已失效，请重新获取 Cookie 并更新到插件设置"
-        if errno in (4100008,) or re.search(r"失效|取消|不存在|过期|违规", msg):
-            return f"115 分享链接已失效或提取码错误：{msg or errno}"
-        if errno in (590075, 770004) or "频繁" in msg:
-            return "115 操作过于频繁，请稍后再试"
-        return f"{default}：{msg or (f'代码 {errno}' if errno else '未知错误')}"
-
-    @staticmethod
-    def _is_duplicate(payload: dict) -> bool:
-        errno = _parse_int(payload.get("errno") or payload.get("errcode") or payload.get("errNo"))
-        msg = str(payload.get("error") or payload.get("message") or payload.get("msg") or "")
-        return errno == 4100024 or bool(re.search(r"重复|已接收|已转存|already", msg, re.I))
-
-    def _snap_page(self, share_code: str, receive_code: str, offset: int = 0, limit: int = 100) -> dict:
-        payload = self._request("GET", "/share/snap", params={
-            "share_code": share_code,
-            "receive_code": receive_code,
-            "cid": "0",
-            "offset": str(offset),
-            "limit": str(limit),
-        })
-        if not self._is_ok(payload):
-            if self._is_duplicate(payload):
-                return {"list": [], "count": 0, "shareTitle": ""}
-            raise _HttpError(self._classify_error(payload, "读取 115 分享文件列表失败"))
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        rows = data.get("list") if isinstance(data.get("list"), list) else []
-        share_info = data.get("shareinfo") if isinstance(data.get("shareinfo"), dict) else {}
-        title = str(share_info.get("share_title") or data.get("share_title") or "").strip()
-        count = _parse_int(data.get("count")) or len(rows)
-        return {"list": rows, "count": count, "shareTitle": title}
-
-    def transfer(self, link: str, password: str = "") -> dict:
-        """把 115 分享链接整体转存到目标目录。"""
-        if not self.cookie:
-            raise _HttpError("未配置 115 Cookie：请在插件设置「115 网盘原生转存」里填写 Cookie")
-        share_code = _share_code_from_url(link)
-        if not share_code:
-            raise _HttpError(f"无法从链接中识别 115 分享码：{link}")
-        receive_code = str(password or "").strip()
-        if not receive_code:
-            query = dict(parse_qsl(urlparse(link).query))
-            receive_code = str(query.get("password") or query.get("pwd") or "").strip()
-        file_ids: List[str] = []
-        share_title = ""
-        offset = 0
-        count = 0
-        for _ in range(50):
-            page = self._snap_page(share_code, receive_code, offset=offset)
-            rows = page["list"]
-            if page["shareTitle"]:
-                share_title = page["shareTitle"]
-            count = int(page["count"] or count)
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                fid = str(row.get("fid") or row.get("file_id") or row.get("cid") or "").strip()
-                if fid and fid not in file_ids:
-                    file_ids.append(fid)
-            if len(rows) < 100 or offset + len(rows) >= count:
-                break
-            offset += len(rows)
-        if not file_ids:
-            raise _HttpError("115 分享里没有可转存的文件")
-        saved = 0
-        duplicated = 0
-        for start in range(0, len(file_ids), self.RECEIVE_BATCH_SIZE):
-            chunk = file_ids[start:start + self.RECEIVE_BATCH_SIZE]
-            payload = self._request("POST", "/share/receive", form={
-                "share_code": share_code,
-                "receive_code": receive_code,
-                "file_id": ",".join(chunk),
-                "cid": self.target_cid,
-            })
-            if self._is_ok(payload):
-                saved += len(chunk)
-                continue
-            if self._is_duplicate(payload):
-                duplicated += len(chunk)
-                continue
-            raise _HttpError(self._classify_error(payload, "115 转存失败"))
-        return {
-            "shareCode": share_code,
-            "shareTitle": share_title,
-            "fileCount": len(file_ids),
-            "savedCount": saved,
-            "duplicatedCount": duplicated,
-            "targetDirId": self.target_cid,
-        }
-
-
 # ----------------------------------------------------------------------
 # 订阅与候选打分
 # ----------------------------------------------------------------------
@@ -1024,7 +854,6 @@ class PanSouFBZ(_PluginBase):
     _stop_event: Optional[threading.Event] = None
     _sync_lock: Optional[threading.Lock] = None
     _manual_lock: Optional[threading.Lock] = None
-    _push_lock: Optional[threading.Lock] = None
     _log_lock: Optional[threading.Lock] = None
     _state_lock: Optional[threading.Lock] = None
     _progress = ""
@@ -1035,7 +864,6 @@ class PanSouFBZ(_PluginBase):
         self._log_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._manual_lock = threading.Lock()
-        self._push_lock = threading.Lock()
 
     # -- 生命周期 ------------------------------------------------------
 
@@ -1047,7 +875,6 @@ class PanSouFBZ(_PluginBase):
         self._stop_event = threading.Event()
         self._sync_lock = threading.Lock()
         self._manual_lock = threading.Lock()
-        self._push_lock = threading.Lock()
         self._progress = ""
         if self._config.get("onlyonce"):
             self._config["onlyonce"] = False
@@ -1088,22 +915,6 @@ class PanSouFBZ(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "按手动关键词搜索盘搜并返回 115 分享链接",
-                "response_model": Response,
-            },
-            {
-                "path": "/manual_result",
-                "endpoint": self.api_manual_result,
-                "methods": ["GET"],
-                "auth": "bear",
-                "summary": "读取最近一次手动搜索的 115 分享结果",
-                "response_model": Response,
-            },
-            {
-                "path": "/push",
-                "endpoint": self.api_push,
-                "methods": ["POST"],
-                "auth": "bear",
-                "summary": "把一条 115 分享转存到 115 网盘或推送到 FBZ 免转存入库",
                 "response_model": Response,
             },
             {
@@ -1165,22 +976,6 @@ class PanSouFBZ(_PluginBase):
                 "kwargs": {},
             })
         return services
-
-    @staticmethod
-    def get_render_mode() -> Tuple[str, str]:
-        """使用 Vue 联邦组件渲染配置页/详情页，并支持侧栏全页入口。"""
-        return "vue", "dist/assets"
-
-    def get_sidebar_nav(self) -> List[Dict[str, Any]]:
-        """在 MoviePilot 左侧栏注册独立的「盘搜搜索」入口。"""
-        return [{
-            "nav_key": "main",
-            "title": "盘搜搜索",
-            "icon": "mdi-magnify",
-            "section": "discovery",
-            "permission": "search",
-            "order": 10,
-        }]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """返回配置页面与默认配置。"""
@@ -1295,69 +1090,7 @@ class PanSouFBZ(_PluginBase):
             return Response(success=False, message=f"手动搜索失败：{result['error']}", data=result)
         count = int(result.get("count") or 0)
         message = f"《{kw}》搜到 {count} 条 115 分享" if count else f"《{kw}》没有搜到 115 分享"
-        payload = dict(result)
-        payload["cloud115Configured"] = bool(str(self._config.get("cloud115_cookie") or "").strip())
-        return Response(success=True, message=message, data=payload)
-
-    def api_manual_result(self) -> Response:
-        """读取最近一次手动搜索结果，供侧栏搜索页初始化恢复。"""
-        result = self._load_manual() or {}
-        payload = dict(result)
-        payload["cloud115Configured"] = bool(str(self._config.get("cloud115_cookie") or "").strip())
-        return Response(success=True, message="", data=payload)
-
-    def api_push(self, url: str = "", password: str = "", mode: str = "transfer") -> Response:
-        """手动推送单条 115 分享：默认转存到自己的 115 网盘，也可选择免转存分享入库。"""
-        link = _normalize_link(str(url or "").strip(), str(password or "").strip())
-        if not link:
-            return Response(success=False, message="分享链接为空", data={})
-        if not _share_code_from_url(link):
-            return Response(success=False, message="不是有效的 115 分享链接", data={})
-        act = str(mode or "transfer").strip().lower()
-        lock = self._push_lock
-        if lock is None:
-            lock = threading.Lock()
-            self._push_lock = lock
-        if not lock.acquire(blocking=False):
-            return Response(success=False, message="已有推送任务正在执行，请稍候", data={})
-        try:
-            if act in ("share", "mount", "免转存", "import"):
-                fbz = FbzClient(self._config)
-                preview = fbz.preview([link])
-                first = self._first_item(preview)
-                if not first.get("ok"):
-                    msg = str(first.get("message") or first.get("error") or "FBZ 预览不通过")
-                    return Response(success=False, message=f"FBZ 预览不通过：{msg}", data={"raw": preview})
-                if first.get("alreadyMounted"):
-                    name = first.get("existingLibraryName") or first.get("existingMountId") or ""
-                    return Response(success=True, message=f"FBZ 已有挂载（{name}），无需重复入库", data={"raw": preview})
-                imported = fbz.import_share([link])
-                item = self._first_item(imported)
-                if isinstance(imported, dict) and imported.get("failed"):
-                    msg = str(item.get("message") or item.get("status") or "FBZ 拒绝导入")
-                    return Response(success=False, message=f"FBZ 导入被拒：{msg}", data={"raw": imported})
-                title = str(first.get("shareTitle") or "")
-                status = str(item.get("status") or "created")
-                msg = f"已推送到 FBZ 免转存入库：{title or '分享'}（{status}）"
-                self._log("INFO", f"手动推送免转存入库：{title or _share_code_from_url(link)}（{status}）")
-                return Response(success=True, message=msg, data={"raw": imported, "mountId": item.get("mountId") or ""})
-            result = Cloud115Client(self._config).transfer(link, str(password or ""))
-            saved = int(result.get("savedCount") or 0)
-            duplicated = int(result.get("duplicatedCount") or 0)
-            title = str(result.get("shareTitle") or "")
-            if saved:
-                msg = f"已转存 {saved} 个文件到 115 网盘：{title or _share_code_from_url(link)}"
-            elif duplicated:
-                msg = f"分享已在 115 网盘中，无需重复转存：{title or _share_code_from_url(link)}"
-            else:
-                msg = f"115 转存完成：{title or _share_code_from_url(link)}"
-            self._log("INFO", f"手动转存 115：{title or _share_code_from_url(link)}（{msg}）")
-            return Response(success=True, message=msg, data=result)
-        except Exception as err:  # noqa: BLE001 - 返回给前端提示
-            self._log("WARN", f"手动推送失败：{err}")
-            return Response(success=False, message=str(err), data={})
-        finally:
-            lock.release()
+        return Response(success=True, message=message, data=result)
 
     # -- 手动搜索 ------------------------------------------------------
 
