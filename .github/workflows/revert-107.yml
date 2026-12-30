@@ -1,0 +1,30 @@
+name: Revert PanSouFBZ 1.0.7
+on:
+  push:
+    paths:
+      - .github/workflows/revert-107.yml
+permissions:
+  contents: write
+jobs:
+  revert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore v1.0.7 files and clean temp workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -r -q --ignore-unmatch plugins.v3/pansoufbz
+          git checkout 68e0234 -- package.v3.json plugins.v3/pansoufbz
+          git rm -f .github/workflows/revert-107.yml
+          git add package.v3.json plugins.v3/pansoufbz
+          git commit -m "revert(pansoufbz): 回退到 v1.0.7"
+          git push origin HEAD:main
+          sleep 30
+          gh release delete PanSouFBZ_v1.1.0 --yes --cleanup-tag || true
+          gh release delete PanSouFBZ_v1.2.0 --yes --cleanup-tag || true
