@@ -1,0 +1,24 @@
+name: Revert PanSouFBZ 1.2.0
+on:
+  push:
+    paths:
+      - .github/workflows/revert-120.yml
+permissions:
+  contents: write
+jobs:
+  revert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Revert to v1.1.0 and clean workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git revert --no-edit a0ec6f9587f7f7e34f5c7807386a3e8af15aabe7
+          git rm .github/workflows/revert-120.yml
+          git commit -m "chore: cleanup temp workflow"
+          git push origin HEAD:main
+          gh release delete PanSouFBZ_v1.2.0 --yes --cleanup-tag || true
