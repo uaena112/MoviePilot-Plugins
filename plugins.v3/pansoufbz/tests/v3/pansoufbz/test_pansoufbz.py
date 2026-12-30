@@ -529,5 +529,98 @@ class TestManualSearch(unittest.TestCase):
         self.assertIn("navigator.clipboard", html)
 
 
+class TestSidebarAndPush(unittest.TestCase):
+    def _plugin(self, **extra):
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, **extra))
+        return plugin
+
+    def test_vue_render_mode_and_sidebar_nav(self):
+        plugin = self._plugin()
+        self.assertEqual(plugin.get_render_mode(), ("vue", "dist/assets"))
+        navs = plugin.get_sidebar_nav()
+        self.assertEqual(len(navs), 1)
+        self.assertEqual(navs[0]["nav_key"], "main")
+        self.assertEqual(navs[0]["title"], "盘搜搜索")
+        self.assertEqual(navs[0]["icon"], "mdi-magnify")
+
+    def test_manual_result_returns_latest(self):
+        plugin = self._plugin()
+        plugin._save_manual({"keyword": "结果页", "count": 1, "items": [{"url": "https://115.com/s/abc"}], "error": ""})
+        resp = plugin.api_manual_result()
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.data["keyword"], "结果页")
+        self.assertEqual(resp.data["items"][0]["url"], "https://115.com/s/abc")
+        self.assertFalse(resp.data["cloud115Configured"])
+
+    def test_push_transfer_uses_cloud115_cookie_and_target(self):
+        plugin = self._plugin(
+            cloud115_cookie="UID=12345_A1; CID=abcdef; SEID=secret; KID=k1",
+            cloud115_target_cid="67890",
+        )
+        calls = []
+
+        def fake_request(_self, method, path, params=None, form=None):
+            calls.append((method, path, params, form))
+            if path == "/share/snap":
+                return {"state": True, "data": {"count": 2, "list": [
+                    {"fid": "f1", "n": "剧01.mp4"}, {"cid": "d1", "n": "附加"},
+                ]}}
+            return {"state": True}
+
+        original = plugin_module.Cloud115Client._request
+        plugin_module.Cloud115Client._request = fake_request
+        try:
+            resp = plugin.api_push(url="https://115cdn.com/s/swabc123?password=pw12", password="pw12", mode="transfer")
+        finally:
+            plugin_module.Cloud115Client._request = original
+        self.assertTrue(resp.success, resp.message)
+        self.assertEqual(resp.data["savedCount"], 2)
+        self.assertEqual(resp.data["targetDirId"], "67890")
+        self.assertEqual(calls[0][1], "/share/snap")
+        self.assertEqual(calls[0][2]["receive_code"], "pw12")
+        self.assertEqual(calls[1][1], "/share/receive")
+        self.assertEqual(calls[1][3]["file_id"], "f1,d1")
+        self.assertEqual(calls[1][3]["cid"], "67890")
+        self.assertEqual(calls[1][3]["share_code"], "swabc123")
+
+    def test_push_transfer_without_cookie_reports_clear_error(self):
+        plugin = self._plugin()
+        resp = plugin.api_push(url="https://115cdn.com/s/swabc123?password=pw12", mode="transfer")
+        self.assertFalse(resp.success)
+        self.assertIn("115 Cookie", resp.message)
+
+    def test_push_share_previews_and_imports_fbz(self):
+        plugin = self._plugin(fbz_url="http://fbz.local", fbz_token="t")
+        seen = {}
+
+        def fake_preview(self, links):
+            seen["preview"] = links
+            return {"items": [{"ok": True, "shareTitle": "分享剧", "shareState": 1}]}
+
+        def fake_import(self, links):
+            seen["import"] = links
+            return {"items": [{"status": "created", "mountId": "m1"}]}
+
+        op, oi = plugin_module.FbzClient.preview, plugin_module.FbzClient.import_share
+        plugin_module.FbzClient.preview = fake_preview
+        plugin_module.FbzClient.import_share = fake_import
+        try:
+            resp = plugin.api_push(url="https://115cdn.com/s/swabc123", password="pw12", mode="share")
+        finally:
+            plugin_module.FbzClient.preview, plugin_module.FbzClient.import_share = op, oi
+        self.assertTrue(resp.success, resp.message)
+        self.assertIn("分享剧", resp.message)
+        self.assertEqual(seen["preview"][0], "https://115cdn.com/s/swabc123?password=pw12")
+        self.assertEqual(seen["import"][0], "https://115cdn.com/s/swabc123?password=pw12")
+
+    def test_cloud115_cookie_normalize_requires_fields(self):
+        with self.assertRaises(plugin_module._HttpError):
+            plugin_module.Cloud115Client({"cloud115_cookie": "UID=1; SEID=x"})
+        client = plugin_module.Cloud115Client({"cloud115_cookie": "foo=bar; UID=123_A; CID=c1; SEID=s1; KID=k"})
+        self.assertEqual(client.cookie, "UID=123_A; CID=c1; SEID=s1; KID=k")
+
+
 if __name__ == "__main__":
     unittest.main()
+
