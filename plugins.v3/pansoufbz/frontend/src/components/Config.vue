@@ -46,6 +46,79 @@
             </v-col>
           </v-row>
 
+          <div class="section-title">搜索与自动入库</div>
+          <v-row dense>
+            <v-col cols="12" md="4">
+              <v-select
+                v-model="config.search_source"
+                label="默认搜索来源"
+                :items="searchSources"
+                item-title="title"
+                item-value="value"
+                variant="outlined"
+                density="compact"
+                hint="手动搜索页可临时切换；自动订阅搜索沿用此来源"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="4">
+              <v-select
+                v-model="config.auto_delivery"
+                label="自动入库方式"
+                :items="autoDeliveries"
+                item-title="title"
+                item-value="value"
+                variant="outlined"
+                density="compact"
+                hint="盘搜来源：转存用 115 Cookie；FBZ 来源：调用 FBZ 资源补全转存"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="4">
+              <v-text-field
+                v-model="config.fbz_source_provider"
+                label="FBZ 资源源插件 ID（可选）"
+                variant="outlined"
+                density="compact"
+                placeholder="community.source.hdhive"
+                hint="留空自动选择 FBZ 里第一个可用资源补全插件"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="4">
+              <v-text-field
+                v-model="config.fbz_account"
+                label="FBZ 云盘账号（可选）"
+                variant="outlined"
+                density="compact"
+                placeholder="v1:账号ID 或留空自动选择"
+                hint="对应 FBZ 缺集与订阅里绑定的保存账号；转存和免转存会各自匹配"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="4">
+              <v-text-field
+                v-model="config.fbz_library_id"
+                label="FBZ 目标媒体库 ID（可选）"
+                variant="outlined"
+                density="compact"
+                placeholder="留空按电影/剧集自动匹配"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="4">
+              <v-text-field
+                v-model="config.fbz_target_dir_id"
+                label="FBZ 目标目录 ID"
+                variant="outlined"
+                density="compact"
+                placeholder="0"
+                hint="FBZ 账号里的保存目录 ID，0 表示根目录"
+                persistent-hint
+              />
+            </v-col>
+          </v-row>
+
           <div class="section-title">盘搜（PanSou）</div>
           <v-row dense>
             <v-col cols="12" md="8">
@@ -270,6 +343,12 @@ const defaults = {
   max_candidates: 3,
   max_items: 20,
   manual_keyword: '',
+  search_source: 'pansou',
+  auto_delivery: 'share',
+  fbz_source_provider: '',
+  fbz_account: '',
+  fbz_library_id: '',
+  fbz_target_dir_id: '0',
   fbz_url: '',
   fbz_token: '',
   fbz_library_type: 'mixed',
@@ -294,6 +373,14 @@ const showToken = ref(false)
 const showFbzToken = ref(false)
 const showCookie = ref(false)
 
+const searchSources = [
+  { title: '盘搜 PanSou（115 分享链接）', value: 'pansou' },
+  { title: 'FBZ 资源源（HDHive 缺集补缺）', value: 'fbz' },
+]
+const autoDeliveries = [
+  { title: '免转存分享入库', value: 'share' },
+  { title: '自动转存到网盘', value: 'transfer' },
+]
 const libraryTypes = [
   { title: '混合（mixed）', value: 'mixed' },
   { title: '电影（movie）', value: 'movie' },
@@ -321,6 +408,9 @@ function applyConfig(source) {
     }
   })
   if (!config.cloud115_target_cid) config.cloud115_target_cid = '0'
+  if (!config.fbz_target_dir_id) config.fbz_target_dir_id = '0'
+  if (!config.search_source) config.search_source = 'pansou'
+  if (!config.auto_delivery) config.auto_delivery = 'share'
 }
 
 onMounted(() => applyConfig(props.initialConfig))

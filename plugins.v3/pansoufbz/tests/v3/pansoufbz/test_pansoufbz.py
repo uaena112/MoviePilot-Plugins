@@ -490,7 +490,7 @@ class TestManualSearch(unittest.TestCase):
         plugin.init_plugin(dict(CONFIG))
         resp = plugin.api_manual_search()
         self.assertFalse(resp.success)
-        self.assertIn("手动搜索关键词", resp.message)
+        self.assertIn("关键词", resp.message)
 
     def test_manual_search_error_saved(self):
         def fake(method, url, timeout=20, headers=None, payload=None, proxy=""):
@@ -621,6 +621,201 @@ class TestSidebarAndPush(unittest.TestCase):
         self.assertEqual(client.cookie, "UID=123_A; CID=c1; SEID=s1; KID=k")
 
 
+class TestFbzResourceSource(unittest.TestCase):
+    def _plugin(self, **extra):
+        plugin = plugin_module.PanSouFBZ()
+        plugin.init_plugin(dict(CONFIG, **extra))
+        return plugin
+
+    def test_manual_search_fbz_expands_resource_cards(self):
+        plugin = self._plugin(search_source="fbz")
+        seen = {}
+
+        def fake_pick(_self, preferred=""):
+            return {"pluginId": "community.source.hdhive", "name": "HDHive"}
+
+        def fake_titles(_self, keyword, media_type="all", limit=8):
+            seen["titles"] = (keyword, media_type)
+            return {"items": [{"tmdbId": 123, "mediaType": "tv", "title": "测试剧", "seriesId": 88}]}
+
+        def fake_search(_self, provider, media_type, tmdb_id, series_id=None, missing_episodes=None):
+            seen["search"] = (provider, media_type, tmdb_id, series_id)
+            return [{
+                "slug": "res-slug-1", "title": "测试剧 4K 全集", "panType": "115",
+                "panLabel": "115", "effectivePoints": 5, "pointsLabel": "5 积分",
+                "shareSize": "12.3 GB", "validateStatus": "valid", "supportedByFbz": True,
+                "tags": [{"label": "4K"}, {"label": "中字"}], "remark": "完结",
+            }]
+
+        op, ot, os_ = (plugin_module.FbzResourceClient.pick_provider,
+                       plugin_module.FbzResourceClient.search_titles,
+                       plugin_module.FbzResourceClient.search)
+        plugin_module.FbzResourceClient.pick_provider = fake_pick
+        plugin_module.FbzResourceClient.search_titles = fake_titles
+        plugin_module.FbzResourceClient.search = fake_search
+        try:
+            resp = plugin.api_manual_search(keyword="测试剧", source="fbz")
+        finally:
+            plugin_module.FbzResourceClient.pick_provider, plugin_module.FbzResourceClient.search_titles, plugin_module.FbzResourceClient.search = op, ot, os_
+        self.assertTrue(resp.success, resp.message)
+        self.assertEqual(resp.data["source"], "fbz")
+        self.assertEqual(resp.data["count"], 1)
+        item = resp.data["items"][0]
+        self.assertEqual(item["kind"], "fbz")
+        self.assertEqual(item["providerId"], "community.source.hdhive")
+        self.assertEqual(item["slug"], "res-slug-1")
+        self.assertEqual(item["pointsLabel"], "5 积分")
+        self.assertIn("测试剧 4K 全集", item["copyText"])
+        self.assertIn("res-slug-1", item["copyText"])
+        self.assertEqual(seen["titles"][0], "测试剧")
+        self.assertEqual(seen["search"], ("community.source.hdhive", "tv", 123, 88))
+
+    def test_push_fbz_resource_fulfills_with_account_and_library(self):
+        plugin = self._plugin(fbz_target_dir_id="777", search_source="fbz")
+        seen = {}
+
+        def fake_accounts(_self):
+            return [{"refKind": "v1", "id": "acc1", "name": "115账号", "panType": "115",
+                     "provider": "cloud115", "supportsTransfer": True, "supportsUnpackTransfer": True,
+                     "supportsDirectShare": True}]
+
+        def fake_libraries(_self):
+            return [{"id": "lib1", "name": "剧集", "libraryType": "tvshows"}]
+
+        def fake_fulfill(_self, provider, payload):
+            seen["provider"] = provider
+            seen["payload"] = payload
+            return {"summary": "已转存 3 个文件", "job": {"id": "job-1", "status": "completed"}}
+
+        oa, ol, of = (plugin_module.FbzResourceClient.accounts, plugin_module.FbzResourceClient.libraries,
+                      plugin_module.FbzResourceClient.fulfill)
+        plugin_module.FbzResourceClient.accounts = fake_accounts
+        plugin_module.FbzResourceClient.libraries = fake_libraries
+        plugin_module.FbzResourceClient.fulfill = fake_fulfill
+        try:
+            resp = plugin.api_push(source="fbz", provider_id="community.source.hdhive", slug="res-slug-1",
+                                   pan_type="115", media_type="tv", tmdb_id="123", series_id="55",
+                                   resource_title="测试剧 4K 全集", expected_points=5, title="测试剧",
+                                   mode="transfer")
+        finally:
+            plugin_module.FbzResourceClient.accounts, plugin_module.FbzResourceClient.libraries, plugin_module.FbzResourceClient.fulfill = oa, ol, of
+        self.assertTrue(resp.success, resp.message)
+        self.assertIn("已转存 3 个文件", resp.message)
+        self.assertEqual(seen["provider"], "community.source.hdhive")
+        payload = seen["payload"]
+        self.assertEqual(payload["deliveryMode"], "transfer_full")
+        self.assertEqual(payload["accountRefKind"], "v1")
+        self.assertEqual(payload["accountId"], "acc1")
+        self.assertEqual(payload["targetLibraryId"], "lib1")
+        self.assertEqual(payload["targetDirId"], "777")
+        self.assertEqual(payload["tmdbId"], 123)
+        self.assertEqual(payload["seriesId"], 55)
+        self.assertEqual(payload["slug"], "res-slug-1")
+        self.assertEqual(payload["expectedPoints"], 5)
+        self.assertEqual(payload["subfolderName"], "测试剧")
+
+    def test_push_fbz_resource_requires_cloud_account(self):
+        plugin = self._plugin()
+        op = plugin_module.FbzResourceClient.accounts
+        plugin_module.FbzResourceClient.accounts = lambda _self: []
+        try:
+            resp = plugin.api_push(source="fbz", provider_id="community.source.hdhive", slug="s1", pan_type="115", media_type="movie",
+                                   tmdb_id="9", mode="transfer")
+        finally:
+            plugin_module.FbzResourceClient.accounts = op
+        self.assertFalse(resp.success)
+        self.assertIn("云盘账号", resp.message)
+
+    def test_sync_fbz_uses_native_subscription_and_fulfills(self):
+        queries_stub._SUBS = [_Sub(id=1, name="示例剧", year="2024", type="电视剧",
+                                   media_source="tmdb", media_id="42", season=2, state="R",
+                                   include="", exclude="", resolution="")]
+        plugin = self._plugin(search_source="fbz", auto_delivery="transfer")
+        seen = {}
+
+        def fake_pick(_self, preferred=""):
+            return {"pluginId": "community.source.hdhive", "name": "HDHive"}
+
+        def fake_search(_self, provider, media_type, tmdb_id, series_id=None, missing_episodes=None):
+            seen["search"] = (provider, media_type, tmdb_id)
+            return [{"slug": "slug-42", "title": "示例剧 4K", "panType": "115",
+                     "effectivePoints": 2, "validateStatus": "valid", "supportedByFbz": True}]
+
+        def fake_accounts(_self):
+            return [{"refKind": "v1", "id": "acc1", "name": "115账号", "panType": "115",
+                     "supportsTransfer": True, "supportsDirectShare": True}]
+
+        def fake_libraries(_self):
+            return [{"id": "lib-tv", "name": "剧集", "libraryType": "tvshows"}]
+
+        def fake_fulfill(_self, provider, payload):
+            seen["fulfill"] = payload
+            return {"summary": "已提交转存", "job": {"id": "job-9", "status": "completed"}}
+
+        names = ["pick_provider", "search", "accounts", "libraries", "fulfill"]
+        originals = {name: getattr(plugin_module.FbzResourceClient, name) for name in names}
+        plugin_module.FbzResourceClient.pick_provider = fake_pick
+        plugin_module.FbzResourceClient.search = fake_search
+        plugin_module.FbzResourceClient.accounts = fake_accounts
+        plugin_module.FbzResourceClient.libraries = fake_libraries
+        plugin_module.FbzResourceClient.fulfill = fake_fulfill
+        try:
+            plugin.run_sync()
+        finally:
+            for name, original in originals.items():
+                setattr(plugin_module.FbzResourceClient, name, original)
+        self.assertEqual(seen["search"], ("community.source.hdhive", "tv", 42))
+        payload = seen["fulfill"]
+        self.assertEqual(payload["deliveryMode"], "transfer_full")
+        self.assertEqual(payload["tmdbId"], 42)
+        self.assertEqual(payload["subfolderName"], "示例剧")
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        item = state["items"]["tmdb:42:2"]
+        self.assertEqual(item["source"], "fbz")
+        self.assertEqual(item["status"], "completed")
+        self.assertEqual(item["slug"], "slug-42")
+        self.assertEqual(item["jobId"], "job-9")
+        result = json.loads((plugin.get_data_path() / plugin_module.RESULT_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(result["mode"], "sync_fbz")
+        self.assertEqual(result["stats"]["imported"], 1)
+
+    def test_sync_pansou_auto_transfer_uses_cloud115(self):
+        queries_stub._SUBS = [_Sub(id=1, name="示例剧", year="2024", type="电视剧",
+                                   media_source="tmdb", media_id="42", season=2, state="R",
+                                   include="", exclude="", resolution="")]
+        plugin = self._plugin(auto_delivery="transfer",
+                              cloud115_cookie="UID=12345_A1; CID=abcdef; SEID=secret")
+        self.calls = []
+        orig_request = plugin_module._request_json
+        plugin_module._request_json = _fake_api(self.calls, [[{
+            "url": "https://115cdn.com/s/aaa111", "password": "1111",
+            "note": "示例剧 2024 S02 2160p 合集",
+        }]], [])
+        transferred = []
+
+        def fake_transfer(_self, link, password=""):
+            transferred.append((link, password))
+            return {"shareTitle": "示例剧", "savedCount": 2, "duplicatedCount": 0,
+                    "targetDirId": "0", "shareCode": "aaa111"}
+
+        orig_transfer = plugin_module.Cloud115Client.transfer
+        plugin_module.Cloud115Client.transfer = fake_transfer
+        try:
+            plugin.run_sync()
+        finally:
+            plugin_module._request_json = orig_request
+            plugin_module.Cloud115Client.transfer = orig_transfer
+        self.assertEqual(len(transferred), 1)
+        self.assertEqual(transferred[0][0], "https://115cdn.com/s/aaa111?password=1111")
+        self.assertFalse(any(str(c[1]).endswith("/preview-batch") for c in self.calls))
+        state = json.loads((plugin.get_data_path() / plugin_module.STATE_FILE).read_text(encoding="utf-8"))
+        item = state["items"]["tmdb:42:2"]
+        self.assertEqual(item["status"], "transferred")
+        self.assertEqual(item["savedCount"], 2)
+        self.assertEqual(item["shareCode"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

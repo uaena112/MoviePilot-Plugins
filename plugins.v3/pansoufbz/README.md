@@ -1,6 +1,6 @@
 # 盘搜订阅入库（PanSouFBZ）
 
-按 MoviePilot 原生订阅，定时调用**盘搜（PanSou）**搜索 115 网盘资源，把挑出来的分享链接推送到 **FBZ（videohack.shop）**做「115 免转存分享入库」；再定时巡检 FBZ 挂载，分享失效就重新搜索并换新链接，结果走 MoviePilot 原生通知。
+按 MoviePilot 原生订阅自动搜索入库，支持两种搜索来源：**盘搜（PanSou）的 115 分享链接**，或 **FBZ 0.2.64+ 资源源（HDHive 缺集补缺/订阅转存）**；入库方式可选「115 免转存分享入库」或「自动转存到网盘」。同时提供侧栏独立搜索页做手动搜索、复制、分享入库与转存，并定时巡检 FBZ 挂载失效换链。
 
 > 插件不下载、不改媒体文件、不依赖 Playwright，纯 HTTP 调用。
 
@@ -35,8 +35,14 @@
 | FBZ | 入库库类型 / NFO 来源 / 重复策略 | 默认 `mixed` / `cloud` / `keep_best` |
 | FBZ | 每轮最多处理订阅数 | 防止一次打太多请求，默认 20 |
 | FBZ | 分享失效自动换新链接 | 关掉就只记录失效不处理 |
-| 115 原生转存 | 115 Cookie | 包含 `UID`、`CID`、`SEID` 的 115 网页 Cookie，用于把分享原生转存进自己的 115 网盘（侧栏搜索页「转存到 115 网盘」按钮） |
+| 115 原生转存 | 115 Cookie | 包含 `UID`、`CID`、`SEID` 的 115 网页 Cookie，用于盘搜来源的「转存到 115 网盘」（手动或自动转存）；只走 FBZ 资源源时可不填 |
 | 115 原生转存 | 转存目标目录 ID | 115 目标文件夹 `cid`，默认 `0`（根目录）；建议填 FBZ 已挂载媒体库对应的目录 |
+| 搜索与入库 | 默认搜索来源 | `pansou` 盘搜 115 分享（可复制真实链接）或 `fbz` FBZ 资源源（HDHive 缺集补缺）；手动搜索页可临时切换，自动订阅搜索沿用此值 |
+| 搜索与入库 | 自动入库方式 | `share` 免转存分享入库，或 `transfer` 自动转存到网盘；盘搜来源的转存用 115 Cookie，FBZ 来源走 FBZ `fulfill` |
+| 搜索与入库 | FBZ 资源源插件 ID | 可选，如 `community.source.hdhive`，留空自动选 FBZ 里第一个可用资源补全插件 |
+| 搜索与入库 | FBZ 云盘账号 | 可选，`refKind:账号ID`（如 `v1:123`）；留空自动按入库方式挑第一个支持转存/免转存的账号 |
+| 搜索与入库 | FBZ 目标媒体库 ID | 可选，留空按电影/剧集自动匹配 `movies`/`tvshows`/`mixed` |
+| 搜索与入库 | FBZ 目标目录 ID | FBZ 所选云盘账号里的保存目录 ID，默认 `0`（根目录） |
 | 匹配 | 严格匹配 | 年份或季与订阅不一致直接淘汰；年份取 MP 原生 TMDB（`media_id`）的上映年与订阅年份两者，命中任一即可（容差 ±1），资源没标年份时严格模式直接跳过 |
 | 匹配 | 关键词带季标记 | 剧集第 2 季起拼成 `名称 S02`；年份不放进关键词（放进去会搜不到），交给打分判定 |
 | 匹配 | 套用订阅的包含/排除/分辨率规则 | 复用 MP 订阅里已配的 `include`/`exclude`/`resolution` |
@@ -52,6 +58,23 @@
    - `POST /api/admin/storage/cloud115-share/preview-batch`
    - `POST /api/admin/storage/cloud115-share/import-batch`
    鉴权头：`X-Emby-Token: <token>`（`Authorization: Bearer` 也支持）。
+
+## FBZ 资源源（缺集补缺/订阅转存，v1.2.0 起）
+
+FBZ 0.2.64+ 新增的「缺集与订阅」不是把逻辑写死在 FBZ 里，而是由资源补全插件（如社区插件 `community.source.hdhive`，即 HDHive / RE:0 资源补全与订阅）通过 FBZ 提供的 `/api/resource-sources/*` 管理接口驱动。插件直接调用这些接口，因此不需要自己抓 HDHive / 115 账号，也不需要 115 Cookie：
+
+- 搜索：`GET /api/resource-sources/providers` 选资源源 → `GET /api/resource-sources/titles?q=...` 匹配 TMDB 条目 → `POST /api/resource-sources/{provider}/search`（`mediaType`、`tmdbId`、`seriesId`、`missingEpisodes`）拿资源卡片；
+- 入库：`GET /api/resource-sources/accounts`、`GET /api/resource-sources/libraries` 选账号和库 → `POST /api/resource-sources/{provider}/fulfill`，body 含 `slug`、`resourceTitle`、`panType`、`expectedPoints`、`deliveryMode`（`share_full`/`transfer_full`，ED2K 自动用 `offline_ed2k`）、`accountRefKind`、`accountId`、`targetLibraryId`、`targetDirId`、`subfolderName` 等；
+- 鉴权：与之前相同的 `X-Emby-Token`，必须勾 **admin** 权限（这些接口在 FBZ 里是管理员接口）。
+
+使用前提：FBZ 已安装并启用 HDHive 资源补全插件、该插件已登录 HDHive 账号且有足够积分、FBZ「缺集与订阅 → 资源来源」里已绑定 115（或光鸭/123）云盘账号并建好媒体库。插件连通性探测里会显示 `fbz_resource` 是否可用、识别到哪个资源源、绑定了几个云盘账号。
+
+两种触发方式：
+
+1. **手动搜索**：左侧栏「盘搜搜索」切到「FBZ 资源源」，输入片名 → 插件按 TMDB 匹配最多 3 个条目并展开全部资源卡片。卡片可「复制资源信息」、「转存到云盘」或「免转存分享入库」；非 115 资源只有转存，不提供免转存分享（FBZ 只有 115 支持免转存）。
+2. **自动订阅搜索**：默认搜索来源选 `fbz`，定时任务读取 MP 原生订阅，直接用订阅的 TMDB ID（非 TMDB 源会先按标题查 FBZ `/titles` 补 ID）调用资源源搜索，按 `auto_delivery` 选 `share_full`/`transfer_full` 提交入库；成功后记录 `source=fbz`、jobId、slug，不重复处理。自动模式只处理 115/光鸭/123 的普通网盘资源，ED2K/磁力仅手动转存时走离线。
+
+> 兼容说明：盘搜来源保留原有完整能力——手动搜索返回真实 115 链接可复制，自动入库可选免转存分享或 115 Cookie 自动转存；定时巡检换链仍走 FBZ `mounts/{mountId}/replace` 原地替换。
 
 ## 盘搜（PanSou）侧准备
 
@@ -109,20 +132,21 @@ FBZ 的自动化规则里确实有触发事件 `115 分享链接失效 (storage.
 
 不依赖 MP 订阅：MoviePilot 左侧栏会多出一个 **「盘搜搜索」** 入口（Vue 联邦全页，`#/plugin-app/PanSouFBZ/main`）：
 
-1. 输入片名/关键词点搜索 → 返回盘搜全部 115 分享结果（最多 100 条）：标题、带提取码的完整链接、提取码、发布时间；
-2. 每条结果支持：**复制链接**（HTTPS 走剪贴板，HTTP 局域网自动退回 `execCommand`，也可长按选中复制）、**转存到 115 网盘**（用插件设置里的 115 Cookie 调 115 原生 `share/receive` 转存到目标目录 ID）、**免转存分享入库**（FBZ `preview-batch` → `import-batch`）；
+1. 顶部切换 **「盘搜 115」/「FBZ 资源源」**；
+   - 盘搜 115：返回全部 115 分享结果（最多 100 条）：标题、带提取码的完整链接、提取码、发布时间；每条可 **复制链接**、**转存到 115 网盘**（115 Cookie）或 **免转存分享入库**（FBZ `preview-batch` → `import-batch`）；
+   - FBZ 资源源：按 TMDB 条目展开资源卡片（网盘、积分、大小、标签、失效状态），每条可 **复制资源信息**、**转存到云盘** 或 **免转存分享入库**（仅 115，走 FBZ `fulfill`）；
 3. 最近一次结果保存到数据目录 `manual.json`，重新打开页面会自动恢复；不要求配置 FBZ。
 
-> 说明：FBZ 0.2.68 的「115 网盘转存」只对通过 FBZ 签名审批的沙箱插件通过内部 `cloud-bridge` 开放，没有对外的管理员 HTTP 接口；因此「转存到 115 网盘」由本插件直接用 115 Cookie 调 `webapi.115.com/share/snap` + `share/receive` 完成，转存到 FBZ 已挂载的目录后等 FBZ 自动扫描入库即可。
+> 说明：FBZ 0.2.68 的普通 115 挂载转存没有对外接口；盘搜来源的「转存到 115 网盘」由本插件直接用 115 Cookie 调 `webapi.115.com/share/snap` + `share/receive` 完成；FBZ 0.2.64+ 的「缺集补缺/订阅转存」则通过 `resource-sources/*` 管理接口调用 FBZ 自己的资源源插件和云盘账号完成（见上文「FBZ 资源源」）。
 
 接口：
-- `POST /api/v1/plugin/PanSouFBZ/manual_search?keyword=xxx`（`auth: bear`）：搜索并返回结果；
+- `POST /api/v1/plugin/PanSouFBZ/manual_search?keyword=xxx&source=pansou|fbz`（`auth: bear`）：按指定来源搜索并返回结果；
 - `GET /api/v1/plugin/PanSouFBZ/manual_result`：读取上次搜索结果；
-- `POST /api/v1/plugin/PanSouFBZ/push?url=...&password=...&mode=transfer|share`：`transfer` 转存到 115 网盘，`share` 推送 FBZ 免转存分享入库。
+- `POST /api/v1/plugin/PanSouFBZ/push`：盘搜来源传 `url/password/mode=transfer|share`；FBZ 资源来源传 `source=fbz&provider_id=...&slug=...&pan_type=...&media_type=...&tmdb_id=...&series_id=...&resource_title=...&expected_points=...&mode=transfer|share`。
 
 ## 页面
 
-- 左侧栏「盘搜搜索」全页：关键词搜索、全部 115 结果、复制链接 / 转存到 115 网盘 / 免转存分享入库；
+- 左侧栏「盘搜搜索」全页：盘搜 115 / FBZ 资源源双来源切换、关键词搜索、复制、转存、免转存分享入库；
 - 插件详情弹窗：显示最近搜索摘要和打开搜索页入口；
 - 插件配置弹窗（Vue 组件）：完整配置项，含 115 Cookie 与转存目标目录 ID。
 

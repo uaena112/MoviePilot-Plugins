@@ -26,7 +26,7 @@ from app.sdk.plugin import _PluginBase
 
 from .page import build_form, build_page
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 
 STATE_FILE = "state.json"
 RESULT_FILE = "result.json"
@@ -70,6 +70,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_items": 20,
     # 手动搜索：保留兼容旧配置，新入口在侧栏「盘搜搜索」页
     "manual_keyword": "",
+    # 搜索来源：pansou=盘搜 115 分享（可复制链接）；fbz=FBZ 资源源（HDHive 缺集补缺/订阅转存）
+    "search_source": "pansou",
+    "auto_delivery": "share",
+    "fbz_source_provider": "",
+    "fbz_account": "",
+    "fbz_library_id": "",
+    "fbz_target_dir_id": "0",
     # 115 网盘原生转存（手动推送时使用）
     "cloud115_cookie": "",
     "cloud115_target_cid": "0",
@@ -164,6 +171,16 @@ def _normalize_config(config: Optional[dict]) -> Dict[str, Any]:
     cfg["pansou_channels"] = _to_str_list(cfg.get("pansou_channels"))
     cfg["pansou_plugins"] = _to_str_list(cfg.get("pansou_plugins"))
     cfg["manual_keyword"] = str(cfg.get("manual_keyword") or "").strip()
+    cfg["search_source"] = str(cfg.get("search_source") or "pansou").strip().lower()
+    if cfg["search_source"] not in ("pansou", "fbz"):
+        cfg["search_source"] = "pansou"
+    cfg["auto_delivery"] = str(cfg.get("auto_delivery") or "share").strip().lower()
+    if cfg["auto_delivery"] not in ("share", "transfer"):
+        cfg["auto_delivery"] = "share"
+    cfg["fbz_source_provider"] = str(cfg.get("fbz_source_provider") or "").strip()
+    cfg["fbz_account"] = str(cfg.get("fbz_account") or "").strip()
+    cfg["fbz_library_id"] = str(cfg.get("fbz_library_id") or "").strip()
+    cfg["fbz_target_dir_id"] = str(cfg.get("fbz_target_dir_id") or "").strip() or "0"
     cfg["pansou_url"] = str(cfg.get("pansou_url") or "").strip()
     cfg["pansou_proxy"] = str(cfg.get("pansou_proxy") or "").strip()
     cfg["fbz_url"] = str(cfg.get("fbz_url") or "").strip().rstrip("/")
@@ -655,6 +672,130 @@ class FbzClient:
         )
 
 
+class FbzResourceClient:
+    """FBZ 0.2.64+「缺集与订阅 / 资源补全」接口客户端。
+
+    FBZ 通过 HDHive 等资源源插件统一搜索、解锁、拆包转存/免转存分享，
+    这里直接调用它对外暴露的 /api/resource-sources/* 管理接口（X-Emby-Token 管理员令牌）。
+    """
+
+    def __init__(self, config: dict) -> None:
+        self.base = str(config.get("fbz_url") or "").strip().rstrip("/")
+        self.token = str(config.get("fbz_token") or "").strip()
+        self.timeout = max(15, int(config.get("pansou_timeout") or 20))
+        self.config = config
+
+    def _headers(self) -> dict:
+        return {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "X-Emby-Token": self.token,
+            "x-emby-client": "FBZ Web",
+        }
+
+    def _url(self, path: str, params: Optional[dict] = None) -> str:
+        if not self.base:
+            raise _HttpError("未配置 FBZ 地址")
+        if not self.token:
+            raise _HttpError("未配置 FBZ API Token")
+        url = f"{self.base}{path}"
+        if params:
+            clean = {k: v for k, v in params.items() if v is not None}
+            if clean:
+                url = f"{url}?{urlencode(clean)}"
+        return url
+
+    def _json(self, method: str, path: str, params: Optional[dict] = None,
+              payload: Optional[dict] = None, timeout: Optional[int] = None) -> Any:
+        return _request_json(
+            method,
+            self._url(path, params),
+            int(timeout or self.timeout),
+            self._headers(),
+            payload if method.upper() != "GET" else None,
+        )
+
+    @staticmethod
+    def provider_id(item: dict) -> str:
+        for key in ("pluginId", "plugin_id", "id", "slug", "providerId"):
+            value = str(item.get(key) or "").strip()
+            if value:
+                return value
+        return ""
+
+    def providers(self) -> List[dict]:
+        data = self._json("GET", "/api/resource-sources/providers")
+        items = data.get("items") if isinstance(data, dict) else data
+        return [item for item in (items or []) if isinstance(item, dict)]
+
+    def pick_provider(self, preferred: str = "") -> dict:
+        items = self.providers()
+        if not items:
+            raise _HttpError("FBZ 未安装/未启用任何资源补全插件（请先在 FBZ 扩展中心安装「HDHive (RE:0) 资源补全与订阅」）")
+        wanted = str(preferred or "").strip()
+        if wanted:
+            for item in items:
+                if wanted in (self.provider_id(item), str(item.get("name") or "").strip()):
+                    return item
+            raise _HttpError(f"FBZ 资源源插件不存在：{wanted}")
+        for item in items:
+            if item.get("enabled") is False:
+                continue
+            return item
+        return items[0]
+
+    def search_titles(self, keyword: str, media_type: str = "all", limit: int = 8) -> dict:
+        data = self._json("GET", "/api/resource-sources/titles", {
+            "q": keyword, "mediaType": media_type or "all", "limit": max(1, min(30, int(limit or 8))),
+        })
+        return data if isinstance(data, dict) else {"items": data or []}
+
+    def search(self, provider: str, media_type: str, tmdb_id: Any,
+               series_id: Any = None, missing_episodes: Optional[List[int]] = None) -> List[dict]:
+        body = {
+            "mediaType": "tv" if str(media_type) == "tv" else "movie",
+            "tmdbId": _parse_int(tmdb_id),
+            "seriesId": series_id,
+            "missingEpisodes": list(missing_episodes or []),
+        }
+        data = self._json("POST", f"/api/resource-sources/{quote(str(provider), safe='')}/search",
+                          payload=body, timeout=max(self.timeout, 45))
+        return [item for item in (data.get("items") or []) if isinstance(item, dict)] if isinstance(data, dict) else []
+
+    def preview_files(self, provider: str, slug: str, refresh: bool = False,
+                      missing_episodes: Optional[List[int]] = None) -> dict:
+        data = self._json("POST", f"/api/resource-sources/{quote(str(provider), safe='')}/preview-files", payload={
+            "slug": slug, "refresh": bool(refresh), "missingEpisodes": list(missing_episodes or []),
+        }, timeout=max(self.timeout, 45))
+        return data if isinstance(data, dict) else {}
+
+    def fulfill(self, provider: str, payload: dict) -> dict:
+        data = self._json("POST", f"/api/resource-sources/{quote(str(provider), safe='')}/fulfill",
+                          payload=payload, timeout=max(self.timeout, 185))
+        return data if isinstance(data, dict) else {}
+
+    def accounts(self) -> List[dict]:
+        data = self._json("GET", "/api/resource-sources/accounts")
+        items = data.get("items") if isinstance(data, dict) else data
+        return [item for item in (items or []) if isinstance(item, dict)]
+
+    def libraries(self) -> List[dict]:
+        data = self._json("GET", "/api/resource-sources/libraries")
+        items = data.get("items") if isinstance(data, dict) else data
+        return [item for item in (items or []) if isinstance(item, dict)]
+
+    def dirs(self, ref_kind: str, account_id: str, parent_id: str = "") -> List[dict]:
+        path = f"/api/resource-sources/accounts/{quote(str(ref_kind), safe='')}/{quote(str(account_id), safe='')}/dirs"
+        data = self._json("GET", path, {"parentId": parent_id} if parent_id else None)
+        items = data.get("items") if isinstance(data, dict) else data
+        return [item for item in (items or []) if isinstance(item, dict)]
+
+    def jobs(self, limit: int = 50) -> List[dict]:
+        data = self._json("GET", "/api/resource-sources/jobs", {"limit": max(1, min(200, int(limit or 50)))})
+        items = data.get("items") if isinstance(data, dict) else data
+        return [item for item in (items or []) if isinstance(item, dict)]
+
+
 class Cloud115Client:
     """115 网盘原生转存客户端：用 115 Cookie 调 webapi.115.com 把分享转存进自己的网盘。"""
 
@@ -823,6 +964,155 @@ class Cloud115Client:
 # ----------------------------------------------------------------------
 # 订阅与候选打分
 # ----------------------------------------------------------------------
+
+
+FBZ_DELIVERY_MODES = ("transfer_missing", "transfer_full", "share_missing", "share_full", "offline_ed2k")
+FBZ_PAN_LABELS = {"115": "115", "guangYa": "光鸭", "123": "123", "ed2k": "ED2K", "magnet": "磁力"}
+
+
+def _fbz_delivery_mode(mode: str) -> str:
+    """把界面上的 share/transfer 映射成 FBZ fulfill 的 deliveryMode。"""
+    raw = str(mode or "").strip().lower()
+    if raw in ("share", "import", "mount", "免转存"):
+        return "share_full"
+    if raw in ("transfer", "转存"):
+        return "transfer_full"
+    if raw in FBZ_DELIVERY_MODES:
+        return raw
+    return "transfer_full"
+
+
+def _fbz_pick_account(accounts: List[dict], pan_type: str, delivery_mode: str,
+                      preferred: str = "") -> dict:
+    """按入库方式挑选 FBZ 资源源里已绑定的云盘账号。"""
+    want_share = delivery_mode.startswith("share")
+    want_offline = delivery_mode == "offline_ed2k"
+    wanted = str(preferred or "").strip()
+    candidates: List[dict] = []
+    for account in accounts:
+        ref_kind = str(account.get("refKind") or account.get("ref_kind") or "").strip()
+        account_id = str(account.get("id") or "").strip()
+        if not account_id:
+            continue
+        if wanted and not (wanted == f"{ref_kind}:{account_id}" or wanted == account_id):
+            continue
+        if want_share:
+            ok = bool(account.get("supportsDirectShare"))
+        elif want_offline:
+            ok = bool(account.get("supportsEd2kOffline"))
+        else:
+            ok = bool(account.get("supportsTransfer"))
+            if ok and pan_type:
+                ok = str(account.get("panType") or "") == str(pan_type)
+        if ok:
+            candidates.append(account)
+    if candidates:
+        return candidates[0]
+    if wanted:
+        # 指定账号不符合该方式时退回自动挑选，避免一条都不试
+        if wanted == str(preferred or ""):
+            return _fbz_pick_account(accounts, pan_type, delivery_mode, "")
+    raise _HttpError(
+        f"FBZ 没有可用于「{delivery_mode}」的云盘账号（请先在 FBZ 缺集与订阅 → 资源来源 绑定云盘账号）"
+    )
+
+
+def _fbz_pick_library(libraries: List[dict], media_type: str, preferred: str = "") -> dict:
+    """挑选 FBZ 目标媒体库：优先配置值，其次按 tv/movie 匹配。"""
+    wanted = str(preferred or "").strip()
+    if wanted:
+        for library in libraries:
+            if str(library.get("id")) == wanted:
+                return library
+    want_types = ["tvshows", "mixed"] if str(media_type) == "tv" else ["movies", "mixed"]
+    for lib_type in want_types:
+        for library in libraries:
+            if str(library.get("libraryType") or library.get("type") or "") == lib_type:
+                return library
+    if libraries:
+        return libraries[0]
+    raise _HttpError("FBZ 没有可选的媒体库（请检查 FBZ 媒体库是否已创建）")
+
+
+def _fbz_resource_item(resource: dict, context: Optional[dict] = None) -> dict:
+    """把 FBZ 资源源返回的资源卡片整理成侧栏搜索页统一的条目结构。"""
+    ctx = context or {}
+    slug = str(resource.get("slug") or resource.get("id") or "").strip()
+    title = str(resource.get("title") or resource.get("resourceTitle") or resource.get("name") or "").strip()
+    pan_type = str(resource.get("panType") or resource.get("pan_type") or "").strip()
+    pan_label = str(resource.get("panLabel") or FBZ_PAN_LABELS.get(pan_type) or pan_type or "网盘").strip()
+    points = _parse_int(resource.get("effectivePoints"))
+    if points is None:
+        points = _parse_int(resource.get("points")) or 0
+    points_label = str(resource.get("pointsLabel") or ("免费" if points <= 0 else f"{points} 积分")).strip()
+    url = str(resource.get("shareUrl") or resource.get("url") or "").strip()
+    password = str(resource.get("accessCode") or resource.get("password") or "").strip()
+    share_code = str(resource.get("shareCode") or "").strip() or _share_code_from_url(url)
+    tags = resource.get("tags") if isinstance(resource.get("tags"), list) else []
+    tag_labels = []
+    for tag in tags:
+        if isinstance(tag, dict):
+            label = str(tag.get("label") or "").strip()
+        else:
+            label = str(tag or "").strip()
+        if label:
+            tag_labels.append(label)
+    meta_bits = [bit for bit in [
+        pan_label, points_label,
+        str(resource.get("shareSize") or "").strip(),
+        " / ".join(tag_labels[:4]),
+        str(resource.get("remark") or "").strip(),
+    ] if bit]
+    copy_lines = [title or slug] + meta_bits
+    if url:
+        copy_lines.append(url + (f" 提取码：{password}" if password and "password=" not in url else ""))
+    elif slug:
+        copy_lines.append(f"FBZ 资源：{slug}")
+    supported = resource.get("supportedByFbz")
+    supported = True if supported is None else bool(supported)
+    return {
+        "kind": "fbz",
+        "source": "fbz",
+        "slug": slug,
+        "providerId": str(context.get("providerId") or resource.get("pluginId") or "").strip(),
+        "title": title,
+        "note": title,
+        "url": url,
+        "password": password,
+        "shareCode": share_code,
+        "copyText": "\n".join(copy_lines),
+        "panType": pan_type,
+        "panLabel": pan_label,
+        "effectivePoints": points,
+        "pointsLabel": points_label,
+        "shareSize": str(resource.get("shareSize") or "").strip(),
+        "tags": tags,
+        "remark": str(resource.get("remark") or "").strip(),
+        "validateStatus": str(resource.get("validateStatus") or "").strip(),
+        "validateMessage": str(resource.get("validateMessage") or "").strip(),
+        "supportedByFbz": supported,
+        "canPreviewFiles": bool(resource.get("canPreviewFiles")),
+        "mediaType": str(ctx.get("mediaType") or ""),
+        "tmdbId": _parse_int(ctx.get("tmdbId")) or 0,
+        "seriesId": ctx.get("seriesId"),
+        "matchedTitle": str(ctx.get("matchedTitle") or ""),
+        "datetime": _now_text(),
+    }
+
+
+def _fbz_job_result(response: dict) -> Tuple[dict, str, str, str]:
+    """解析 FBZ fulfill 返回：统一取出 job、status、summary、错误。"""
+    data = response if isinstance(response, dict) else {}
+    job = data.get("job") if isinstance(data.get("job"), dict) else data
+    status = str(job.get("status") or data.get("status") or "").strip()
+    summary = str(data.get("summary") or job.get("summary") or job.get("resultSummary") or "").strip()
+    err = data.get("error") or job.get("errorMessage") or data.get("errorMessage") or ""
+    if isinstance(err, dict):
+        err = err.get("message") or str(err)
+    message = str(err or "").strip()
+    if not message and data.get("success") is False:
+        message = str(data.get("message") or "FBZ 拒绝入库")
+    return job, status, summary, message
 
 
 def _sub_key(item: dict) -> str:
@@ -1273,47 +1563,65 @@ class PanSouFBZ(_PluginBase):
             detail["fbz"] = f"可用，已有挂载 {len(data.get('items') or [])} 项"
         except Exception as err:  # noqa: BLE001
             detail["fbz"] = f"不可用：{err}"
+        try:
+            rc = FbzResourceClient(self._config)
+            provider = rc.pick_provider(str(self._config.get("fbz_source_provider") or ""))
+            accounts = rc.accounts()
+            detail["fbz_resource"] = f"可用，资源源 {rc.provider_id(provider)}，已绑定云盘账号 {len(accounts)} 个"
+        except Exception as err:  # noqa: BLE001
+            detail["fbz_resource"] = f"未启用：{err}"
         ok = not any(str(value).startswith("不可用") for value in detail.values())
         self._log("INFO" if ok else "WARN", f"连通性探测：{detail}")
         return Response(success=ok, message="；".join(f"{k} {v}" for k, v in detail.items()), data=detail)
 
-    def api_manual_search(self, keyword: str = "") -> Response:
-        """按手动关键词搜索盘搜，返回 115 分享链接并保存结果供详情页展示。"""
+    def api_manual_search(self, keyword: str = "", source: str = "") -> Response:
+        """按手动关键词搜索：盘搜返回 115 分享链接，或 FBZ 资源源返回可入库资源。"""
         kw = str(keyword or "").strip() or str(self._config.get("manual_keyword") or "").strip()
         if not kw:
             return Response(
                 success=False,
-                message="请先在插件设置的「手动搜索关键词」填写片名并保存",
+                message="请先输入要搜索的片名或关键词",
                 data={},
             )
         if self._manual_lock is not None and self._manual_lock.locked():
             return Response(success=False, message="已有手动搜索正在执行，请稍候", data={})
-        result = self.run_manual_search(kw)
+        src = str(source or self._config.get("search_source") or "pansou").strip().lower()
+        if src not in ("pansou", "fbz"):
+            src = "pansou"
+        result = self.run_manual_search_fbz(kw) if src == "fbz" else self.run_manual_search(kw)
         if result is None:
             return Response(success=False, message="已有手动搜索正在执行，请稍候", data={})
         if result.get("error"):
             return Response(success=False, message=f"手动搜索失败：{result['error']}", data=result)
         count = int(result.get("count") or 0)
-        message = f"《{kw}》搜到 {count} 条 115 分享" if count else f"《{kw}》没有搜到 115 分享"
+        if src == "fbz":
+            message = f"《{kw}》在 FBZ 资源源搜到 {count} 条资源" if count else f"《{kw}》在 FBZ 资源源没有搜到资源"
+        else:
+            message = f"《{kw}》搜到 {count} 条 115 分享" if count else f"《{kw}》没有搜到 115 分享"
         payload = dict(result)
+        payload["source"] = src
         payload["cloud115Configured"] = bool(str(self._config.get("cloud115_cookie") or "").strip())
+        payload["fbzSourceConfigured"] = bool(self._config.get("fbz_url") and self._config.get("fbz_token"))
         return Response(success=True, message=message, data=payload)
 
     def api_manual_result(self) -> Response:
         """读取最近一次手动搜索结果，供侧栏搜索页初始化恢复。"""
         result = self._load_manual() or {}
         payload = dict(result)
+        payload["defaultSource"] = str(self._config.get("search_source") or "pansou")
         payload["cloud115Configured"] = bool(str(self._config.get("cloud115_cookie") or "").strip())
+        payload["fbzSourceConfigured"] = bool(self._config.get("fbz_url") and self._config.get("fbz_token"))
         return Response(success=True, message="", data=payload)
 
-    def api_push(self, url: str = "", password: str = "", mode: str = "transfer") -> Response:
-        """手动推送单条 115 分享：默认转存到自己的 115 网盘，也可选择免转存分享入库。"""
-        link = _normalize_link(str(url or "").strip(), str(password or "").strip())
-        if not link:
-            return Response(success=False, message="分享链接为空", data={})
-        if not _share_code_from_url(link):
-            return Response(success=False, message="不是有效的 115 分享链接", data={})
+    def api_push(self, url: str = "", password: str = "", mode: str = "transfer",
+                 source: str = "", provider_id: str = "", slug: str = "",
+                 pan_type: str = "", media_type: str = "", tmdb_id: Any = "",
+                 series_id: Any = None, resource_title: str = "", expected_points: Any = 0,
+                 title: str = "", target_library_id: Any = "", target_dir_id: str = "",
+                 subfolder_name: str = "") -> Response:
+        """推送单条资源：盘搜链接可转存 115 / 免转存入库；FBZ 资源走 FBZ fulfill。"""
         act = str(mode or "transfer").strip().lower()
+        src = str(source or "").strip().lower()
         lock = self._push_lock
         if lock is None:
             lock = threading.Lock()
@@ -1321,6 +1629,19 @@ class PanSouFBZ(_PluginBase):
         if not lock.acquire(blocking=False):
             return Response(success=False, message="已有推送任务正在执行，请稍候", data={})
         try:
+            if src == "fbz" or str(slug or "").strip():
+                return self._push_fbz_resource(
+                    act=act, provider_id=provider_id, slug=slug, pan_type=pan_type,
+                    media_type=media_type, tmdb_id=tmdb_id, series_id=series_id,
+                    resource_title=resource_title, expected_points=expected_points,
+                    title=title, target_library_id=target_library_id,
+                    target_dir_id=target_dir_id, subfolder_name=subfolder_name,
+                )
+            link = _normalize_link(str(url or "").strip(), str(password or "").strip())
+            if not link:
+                return Response(success=False, message="分享链接为空", data={})
+            if not _share_code_from_url(link):
+                return Response(success=False, message="不是有效的 115 分享链接", data={})
             if act in ("share", "mount", "免转存", "import"):
                 fbz = FbzClient(self._config)
                 preview = fbz.preview([link])
@@ -1336,28 +1657,99 @@ class PanSouFBZ(_PluginBase):
                 if isinstance(imported, dict) and imported.get("failed"):
                     msg = str(item.get("message") or item.get("status") or "FBZ 拒绝导入")
                     return Response(success=False, message=f"FBZ 导入被拒：{msg}", data={"raw": imported})
-                title = str(first.get("shareTitle") or "")
+                share_title = str(first.get("shareTitle") or "")
                 status = str(item.get("status") or "created")
-                msg = f"已推送到 FBZ 免转存入库：{title or '分享'}（{status}）"
-                self._log("INFO", f"手动推送免转存入库：{title or _share_code_from_url(link)}（{status}）")
+                msg = f"已推送到 FBZ 免转存入库：{share_title or '分享'}（{status}）"
+                self._log("INFO", f"手动推送免转存入库：{share_title or _share_code_from_url(link)}（{status}）")
                 return Response(success=True, message=msg, data={"raw": imported, "mountId": item.get("mountId") or ""})
             result = Cloud115Client(self._config).transfer(link, str(password or ""))
             saved = int(result.get("savedCount") or 0)
             duplicated = int(result.get("duplicatedCount") or 0)
-            title = str(result.get("shareTitle") or "")
+            share_title = str(result.get("shareTitle") or "")
             if saved:
-                msg = f"已转存 {saved} 个文件到 115 网盘：{title or _share_code_from_url(link)}"
+                msg = f"已转存 {saved} 个文件到 115 网盘：{share_title or _share_code_from_url(link)}"
             elif duplicated:
-                msg = f"分享已在 115 网盘中，无需重复转存：{title or _share_code_from_url(link)}"
+                msg = f"分享已在 115 网盘中，无需重复转存：{share_title or _share_code_from_url(link)}"
             else:
-                msg = f"115 转存完成：{title or _share_code_from_url(link)}"
-            self._log("INFO", f"手动转存 115：{title or _share_code_from_url(link)}（{msg}）")
+                msg = f"115 转存完成：{share_title or _share_code_from_url(link)}"
+            self._log("INFO", f"手动转存 115：{share_title or _share_code_from_url(link)}（{msg}）")
             return Response(success=True, message=msg, data=result)
         except Exception as err:  # noqa: BLE001 - 返回给前端提示
             self._log("WARN", f"手动推送失败：{err}")
             return Response(success=False, message=str(err), data={})
         finally:
             lock.release()
+
+    def _push_fbz_resource(self, act: str, provider_id: str, slug: str, pan_type: str,
+                           media_type: str, tmdb_id: Any, series_id: Any,
+                           resource_title: str, expected_points: Any, title: str,
+                           target_library_id: Any, target_dir_id: str,
+                           subfolder_name: str) -> Response:
+        """调用 FBZ /resource-sources/{provider}/fulfill 完成转存或免转存入库。"""
+        slug = str(slug or "").strip()
+        if not slug:
+            return Response(success=False, message="FBZ 资源缺少 slug，无法入库", data={})
+        provider = str(provider_id or "").strip()
+        client = FbzResourceClient(self._config)
+        if not provider:
+            provider = client.provider_id(client.pick_provider(str(self._config.get("fbz_source_provider") or "")))
+        mtype = "tv" if str(media_type or "").strip().lower() in ("tv", "电视剧", "series") else "movie"
+        tmdb = _parse_int(tmdb_id)
+        if not tmdb:
+            return Response(success=False, message="FBZ 入库缺少 TMDB ID", data={})
+        delivery = _fbz_delivery_mode(act)
+        pan_type = str(pan_type or "").strip()
+        if delivery.startswith("share") and pan_type and pan_type != "115":
+            return Response(success=False, message="只有 115 资源支持免转存分享入库，请改用「转存到云盘」", data={})
+        if delivery.startswith("transfer") and pan_type in ("ed2k", "magnet"):
+            delivery = "offline_ed2k"
+        account = _fbz_pick_account(
+            client.accounts(), str(pan_type or ""), delivery, str(self._config.get("fbz_account") or "")
+        )
+        library = _fbz_pick_library(
+            client.libraries(), mtype,
+            str(target_library_id or self._config.get("fbz_library_id") or ""),
+        )
+        series = _parse_int(series_id)
+        dir_id = str(target_dir_id or self._config.get("fbz_target_dir_id") or "0").strip() or "0"
+        display_title = str(title or resource_title or slug).strip()
+        payload = {
+            "mediaType": mtype,
+            "tmdbId": tmdb,
+            "seriesId": series,
+            "requestId": None,
+            "title": display_title,
+            "slug": slug,
+            "resourceTitle": str(resource_title or display_title),
+            "panType": str(pan_type or ""),
+            "expectedPoints": _parse_int(expected_points) or 0,
+            "deliveryMode": delivery,
+            "accountRefKind": str(account.get("refKind") or account.get("ref_kind") or "v1"),
+            "accountId": str(account.get("id") or ""),
+            "accountProvider": str(account.get("provider") or ""),
+            "targetLibraryId": library.get("id"),
+            "targetDirId": dir_id,
+            "subfolderName": str(subfolder_name or display_title),
+            "selectedEpisodes": [],
+            "selectedFiles": [],
+        }
+        response = client.fulfill(provider, payload)
+        if response.get("success") is False or response.get("error"):
+            err = response.get("error")
+            msg = err.get("message") if isinstance(err, dict) else str(err or response.get("message") or "FBZ 拒绝入库")
+            return Response(success=False, message=f"FBZ 入库失败：{msg}", data={"raw": response})
+        job = response.get("job") if isinstance(response.get("job"), dict) else response
+        summary = str(response.get("summary") or job.get("summary") or job.get("resultSummary") or "").strip()
+        status = str(job.get("status") or "").strip()
+        message = f"已提交 FBZ 入库：{display_title}"
+        if summary:
+            message += f"（{summary}）"
+        elif status:
+            message += f"（{status}）"
+        self._log("INFO", f"FBZ 资源入库：{display_title} [slug={slug} mode={delivery}] → {summary or status or '已提交'}")
+        return Response(success=True, message=message, data={
+            "providerId": provider, "deliveryMode": delivery, "job": job, "raw": response,
+        })
 
     # -- 手动搜索 ------------------------------------------------------
 
@@ -1401,10 +1793,275 @@ class PanSouFBZ(_PluginBase):
             self._log("INFO", f"手动搜索《{kw}》：{len(items)} 条 115 分享（{result['duration_seconds']} 秒）")
         return result
 
+    def run_manual_search_fbz(self, keyword: str = "") -> Optional[dict]:
+        """按关键词在 FBZ 资源源（HDHive 等）里搜标题并展开资源卡片。"""
+        kw = str(keyword or "").strip() or str(self._config.get("manual_keyword") or "").strip()
+        if not kw:
+            return None
+        lock = self._manual_lock
+        if lock is None:
+            lock = threading.Lock()
+            self._manual_lock = lock
+        if not lock.acquire(blocking=False):
+            logger.info("盘搜订阅入库：已有手动搜索在执行，跳过本次")
+            return None
+        started = time.time()
+        items: List[dict] = []
+        error = ""
+        self._progress = f"FBZ 资源源搜索：{kw}"
+        try:
+            client = FbzResourceClient(self._config)
+            provider = client.pick_provider(str(self._config.get("fbz_source_provider") or ""))
+            provider_id = client.provider_id(provider)
+            titles_data = client.search_titles(kw, "all", 8)
+            titles = [t for t in (titles_data.get("items") or []) if isinstance(t, dict)]
+            picked = [t for t in titles if (_parse_int(t.get("tmdbId")) or 0) > 0][:3]
+            if not picked:
+                error = "FBZ 没找到对应的 TMDB 条目，换个关键词或直接填 TMDB ID"
+            seen = set()
+            for title_item in picked:
+                tmdb_id = _parse_int(title_item.get("tmdbId"))
+                mtype = "tv" if str(title_item.get("mediaType") or "").lower() in ("tv", "series", "电视剧") else "movie"
+                series_id = title_item.get("seriesId")
+                resources = client.search(provider_id, mtype, tmdb_id, series_id, [])
+                for resource in resources:
+                    item = _fbz_resource_item(resource, {
+                        "providerId": provider_id,
+                        "mediaType": mtype,
+                        "tmdbId": tmdb_id,
+                        "seriesId": series_id,
+                        "matchedTitle": title_item.get("title") or kw,
+                    })
+                    dedupe = f"{item.get('providerId')}:{item.get('slug') or item.get('title')}"
+                    if not item.get("slug") or dedupe in seen:
+                        continue
+                    seen.add(dedupe)
+                    items.append(item)
+                    if len(items) >= MAX_MANUAL_ITEMS:
+                        break
+                if len(items) >= MAX_MANUAL_ITEMS:
+                    break
+        except Exception as err:  # noqa: BLE001 - 错误回传给页面，不中断宿主
+            error = str(err)
+        finally:
+            self._progress = ""
+            result = {
+                "keyword": kw,
+                "source": "fbz",
+                "finished_at": _now_text(),
+                "duration_seconds": round(time.time() - started, 1),
+                "count": len(items),
+                "items": items,
+                "error": error,
+            }
+            self._save_manual(result)
+            lock.release()
+        if error:
+            self._log("WARN", f"FBZ 资源源搜索《{kw}》失败：{error}")
+        else:
+            self._log("INFO", f"FBZ 资源源搜索《{kw}》：{len(items)} 条资源（{result['duration_seconds']} 秒）")
+        return result
+
     # -- 搜索入库 ------------------------------------------------------
+
+    def run_sync_fbz(self) -> None:
+        """按 MoviePilot 原生订阅，直接调用 FBZ 资源源搜索并转存/免转存入库。"""
+        lock = self._sync_lock
+        stop = self._stop_event
+        if lock is None or stop is None:
+            return
+        if not lock.acquire(blocking=False):
+            logger.info("盘搜订阅入库：已有任务在执行，跳过本次 FBZ 资源源搜索")
+            return
+        started = time.time()
+        stats: Dict[str, Any] = {
+            "subscriptions": 0, "already": 0, "searched": 0, "imported": 0,
+            "duplicated": 0, "skipped": 0, "failed": 0, "no_result": 0,
+        }
+        rows: List[dict] = []
+        errors: List[str] = []
+        self._progress = "正在读取订阅"
+        try:
+            if not self._config.get("fbz_url") or not self._config.get("fbz_token"):
+                raise RuntimeError("未配置 FBZ 地址或 API Token")
+            subs = self._load_subscriptions()
+            stats["subscriptions"] = len(subs)
+            if not subs:
+                self._log("INFO", "没有可处理的订阅（全部已完结或已暂停）")
+            client = FbzResourceClient(self._config)
+            provider = client.pick_provider(str(self._config.get("fbz_source_provider") or ""))
+            provider_id = client.provider_id(provider)
+            accounts = client.accounts()
+            libraries = client.libraries()
+            delivery = "share_full" if str(self._config.get("auto_delivery") or "share") == "share" else "transfer_full"
+            state = self._load_state()
+            limit = int(self._config.get("max_items") or 20)
+            tries = int(self._config.get("max_candidates") or 3)
+            processed = 0
+            for item in subs:
+                if stop.is_set():
+                    errors.append("任务被中断")
+                    break
+                key = _sub_key(item)
+                saved = state["items"].get(key) or {}
+                if (saved.get("shareCode") and saved.get("status") not in ("expired", "removed")) or \
+                        saved.get("status") in ("transferred", "submitted", "completed", "imported"):
+                    stats["already"] += 1
+                    continue
+                if processed >= limit:
+                    break
+                processed += 1
+                mtype = "tv" if str(item.get("type") or "") == "电视剧" else "movie"
+                tmdb_id = _parse_int(item.get("media_id")) if str(item.get("media_source") or "tmdb") == "tmdb" else None
+                series_id = None
+                resolved_title = str(item.get("name") or "")
+                if not tmdb_id:
+                    self._progress = f"FBZ 匹配条目《{resolved_title}》"
+                    titles = client.search_titles(resolved_title, mtype, 8).get("items") or []
+                    titles = [t for t in titles if isinstance(t, dict) and (_parse_int(t.get("tmdbId")) or 0) > 0]
+                    if titles:
+                        picked = next(
+                            (t for t in titles if _normalize_text(str(t.get("title") or "")) == _normalize_text(resolved_title)),
+                            titles[0],
+                        )
+                        tmdb_id = _parse_int(picked.get("tmdbId"))
+                        mtype = "tv" if str(picked.get("mediaType") or "").lower() in ("tv", "series") else "movie"
+                        series_id = picked.get("seriesId")
+                        resolved_title = str(picked.get("title") or resolved_title)
+                if not tmdb_id:
+                    stats["no_result"] += 1
+                    rows.append(self._row(item, resolved_title, "无匹配条目", "FBZ 标题搜索没找到 TMDB ID", ""))
+                    continue
+                self._progress = f"FBZ 搜索《{resolved_title}》：{provider_id}"
+                stats["searched"] += 1
+                try:
+                    resources = client.search(provider_id, mtype, tmdb_id, series_id, [])
+                except Exception as err:  # noqa: BLE001
+                    stats["failed"] += 1
+                    errors.append(f"《{item.get('name')}》FBZ 搜索失败：{err}")
+                    self._log("WARN", f"FBZ 搜索失败：《{item.get('name')}》：{err}")
+                    continue
+                candidates = []
+                for resource in resources:
+                    if not isinstance(resource, dict):
+                        continue
+                    if not str(resource.get("slug") or "").strip():
+                        continue
+                    if resource.get("supportedByFbz") is False:
+                        continue
+                    if str(resource.get("validateStatus") or "").lower() == "invalid":
+                        continue
+                    pan = str(resource.get("panType") or "")
+                    if delivery.startswith("share") and pan != "115":
+                        continue
+                    if pan not in ("115", "guangYa", "123"):
+                        continue
+                    candidates.append(resource)
+                candidates.sort(key=lambda res: (
+                    0 if str(res.get("panType") or "") == "115" else 1,
+                    _parse_int(res.get("effectivePoints")) or 0,
+                ))
+                if not candidates:
+                    stats["no_result"] += 1
+                    rows.append(self._row(item, resolved_title, "无合适资源", f"{len(resources)} 条资源均不可用", ""))
+                    self._log("INFO", f"《{item.get('name')}》：FBZ 返回 {len(resources)} 条资源，没有可入库的候选")
+                    continue
+                notes: List[str] = []
+                done = False
+                for resource in candidates[:tries]:
+                    pan = str(resource.get("panType") or "")
+                    slug = str(resource.get("slug") or "")
+                    title = str(resource.get("title") or resolved_title)
+                    try:
+                        account = _fbz_pick_account(
+                            accounts, pan, delivery, str(self._config.get("fbz_account") or "")
+                        )
+                        library = _fbz_pick_library(
+                            libraries, mtype, str(self._config.get("fbz_library_id") or "")
+                        )
+                        payload = {
+                            "mediaType": mtype,
+                            "tmdbId": tmdb_id,
+                            "seriesId": _parse_int(series_id),
+                            "requestId": None,
+                            "title": resolved_title,
+                            "slug": slug,
+                            "resourceTitle": title,
+                            "panType": pan,
+                            "expectedPoints": _parse_int(resource.get("effectivePoints")) or 0,
+                            "deliveryMode": delivery,
+                            "accountRefKind": str(account.get("refKind") or account.get("ref_kind") or "v1"),
+                            "accountId": str(account.get("id") or ""),
+                            "accountProvider": str(account.get("provider") or ""),
+                            "targetLibraryId": library.get("id"),
+                            "targetDirId": str(self._config.get("fbz_target_dir_id") or "0"),
+                            "subfolderName": resolved_title,
+                            "selectedEpisodes": [],
+                            "selectedFiles": [],
+                        }
+                        response = client.fulfill(provider_id, payload)
+                    except Exception as err:  # noqa: BLE001
+                        notes.append(f"{title}：{err}")
+                        continue
+                    job, job_status, summary, err = _fbz_job_result(response)
+                    if err:
+                        notes.append(f"{title}：{err}")
+                        continue
+                    job_id = str(job.get("id") or response.get("jobId") or "")
+                    entry = {
+                        "key": key,
+                        "sub_id": item.get("id"),
+                        "title": item.get("name"),
+                        "year": item.get("year"),
+                        "type": item.get("type"),
+                        "season": item.get("season"),
+                        "source": "fbz",
+                        "providerId": provider_id,
+                        "slug": slug,
+                        "resourceTitle": title,
+                        "panType": pan,
+                        "deliveryMode": delivery,
+                        "jobId": job_id,
+                        "jobStatus": job_status,
+                        "status": "completed" if job_status == "completed" else "submitted",
+                        "message": summary,
+                        "added_at": _now_text(),
+                        "checked_at": _now_text(),
+                    }
+                    state["items"][key] = entry
+                    stats["imported"] += 1
+                    done = True
+                    action = "已提交免转存入库" if delivery.startswith("share") else "已提交转存"
+                    rows.append(self._row(item, resolved_title, action, summary or job_status or "已提交", ""))
+                    self._log("INFO", f"《{item.get('name')}》FBZ 资源入库：{title}（{summary or job_status or '已提交'}）")
+                    break
+                if not done:
+                    stats["failed"] += 1
+                    rows.append(self._row(item, resolved_title, "入库失败", "；".join(notes[:3]) or "没有可用候选", ""))
+            self._save_state(state)
+        except Exception as err:  # noqa: BLE001
+            errors.append(str(err))
+            self._log("ERROR", f"FBZ 资源源搜索入库异常终止：{err}")
+            logger.exception(f"盘搜订阅入库：FBZ 资源源搜索入库异常终止：{err}")
+        finally:
+            self._progress = ""
+            stats["duration_seconds"] = round(time.time() - started, 1)
+            stats["errors"] = len(errors)
+            self._save_result({"finished_at": _now_text(), "mode": "sync_fbz", "stats": stats,
+                              "rows": rows[:500], "errors": errors[:20]})
+            lock.release()
+        summary = (
+            f"订阅 {stats['subscriptions']} 个，搜索 {stats['searched']} 个，"
+            f"新入库 {stats['imported']} 个，已存在 {stats['duplicated'] + stats['already']} 个，"
+            f"无资源 {stats['no_result']} 个，失败 {stats['failed']} 个"
+        )
+        self._log("INFO" if not errors else "WARN", f"FBZ 资源源搜索入库完成（{stats['duration_seconds']} 秒）：{summary}")
+        self._notify("盘搜订阅入库完成", summary + (f"\n异常 {len(errors)} 条，详见插件日志" if errors else ""))
 
     def run_sync(self) -> None:
         """按订阅搜索 115 资源并推送到 FBZ 入库。"""
+        if str(self._config.get("search_source") or "pansou") == "fbz":
+            return self.run_sync_fbz()
         lock = self._sync_lock
         stop = self._stop_event
         if lock is None or stop is None:
@@ -1423,6 +2080,8 @@ class PanSouFBZ(_PluginBase):
         try:
             if not self._config.get("fbz_url") or not self._config.get("fbz_token"):
                 raise RuntimeError("未配置 FBZ 地址或 API Token")
+            if str(self._config.get("auto_delivery") or "share") == "transfer" and not str(self._config.get("cloud115_cookie") or "").strip():
+                raise RuntimeError("自动转存模式需要先配置 115 Cookie（或改用 FBZ 资源源搜索）")
             subs = self._load_subscriptions()
             stats["subscriptions"] = len(subs)
             if not subs:
@@ -1442,7 +2101,8 @@ class PanSouFBZ(_PluginBase):
                     break
                 key = _sub_key(item)
                 saved = state["items"].get(key) or {}
-                if saved.get("shareCode") and saved.get("status") not in ("expired", "removed"):
+                if (saved.get("shareCode") and saved.get("status") not in ("expired", "removed")) or \
+                        saved.get("status") in ("transferred", "submitted", "completed", "imported"):
                     stats["already"] += 1
                     continue
                 if processed >= limit:
@@ -1722,6 +2382,72 @@ class PanSouFBZ(_PluginBase):
 
     # -- 入库动作 ------------------------------------------------------
 
+    def _push_candidates_transfer(
+        self,
+        item: dict,
+        ranked: List[dict],
+        state: dict,
+        stop: threading.Event,
+    ) -> Dict[str, Any]:
+        """自动转存模式：用 115 Cookie 把候选分享转存进自己的 115 网盘。"""
+        tries = int(self._config.get("max_candidates") or 3)
+        used = state.get("used_codes") or {}
+        notes: List[str] = []
+        cloud = Cloud115Client(self._config)
+        for candidate in ranked[:tries]:
+            if stop.is_set():
+                break
+            code = candidate.get("shareCode") or ""
+            link = _normalize_link(candidate.get("url") or "", candidate.get("password") or "")
+            if not link or not code:
+                continue
+            owner = used.get(code)
+            if owner and owner.get("key") != _sub_key(item):
+                notes.append(f"{code} 已被其他订阅占用")
+                continue
+            try:
+                result = cloud.transfer(link, str(candidate.get("password") or ""))
+            except Exception as err:  # noqa: BLE001
+                notes.append(f"{code} 转存失败：{err}")
+                continue
+            saved = int(result.get("savedCount") or 0)
+            duplicated = int(result.get("duplicatedCount") or 0)
+            if not saved and not duplicated:
+                notes.append(f"{code} 转存未返回成功结果")
+                continue
+            key = _sub_key(item)
+            entry = state["items"].get(key) or {}
+            entry.update({
+                "key": key,
+                "sub_id": item.get("id"),
+                "title": item.get("name"),
+                "year": item.get("year"),
+                "type": item.get("type"),
+                "season": item.get("season"),
+                "keyword": _build_keyword(item, bool(self._config.get("include_season"))),
+                "shareCode": "",
+                "code": code,
+                "url": link,
+                "note": candidate.get("note"),
+                "source": "pansou-transfer",
+                "status": "transferred",
+                "savedCount": saved,
+                "duplicatedCount": duplicated,
+                "added_at": _now_text(),
+                "checked_at": _now_text(),
+                "score": candidate.get("score"),
+                "reason": candidate.get("reason"),
+            })
+            entry.pop("last_error", None)
+            state["items"][key] = entry
+            state.setdefault("used_codes", {})[code] = {"key": key, "at": _now_text()}
+            title = str(result.get("shareTitle") or candidate.get("note") or code)
+            message = f"已转存 {saved} 个文件到 115 网盘：{title}" if saved else f"115 网盘已存在：{title}"
+            self._log("INFO", f"《{item.get('name')}》自动转存 115：{title}（{saved} 新增 / {duplicated} 已存在）")
+            return {"ok": True, "duplicated": False, "shareCode": code, "message": message}
+        return {"ok": False, "duplicated": False, "shareCode": "",
+                "message": "；".join(notes[:3]) or "没有可用候选"}
+
     def _push_candidates(
         self,
         fbz: FbzClient,
@@ -1733,6 +2459,8 @@ class PanSouFBZ(_PluginBase):
         replace_mount_id: str = "",
     ) -> Dict[str, Any]:
         """按排序依次尝试候选：预览通过就导入；换链时调用 FBZ 原生替换接口原地换，不新建挂载。"""
+        if not replace_mount_id and str(self._config.get("auto_delivery") or "share") == "transfer":
+            return self._push_candidates_transfer(item, ranked, state, stop)
         tries = int(self._config.get("max_candidates") or 3)
         used = state.get("used_codes") or {}
         notes: List[str] = []
